@@ -167,6 +167,7 @@ struct common_speculative_impl {
     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
 
     virtual bool process(const llama_batch & batch) = 0;
+    virtual bool process(const llama_batch & batch, bool /*is_prompt*/) { return process(batch); }
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
@@ -957,6 +958,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // contexts share one Metal queue, so graphs still execute in submit order.
     bool async_inject = false;
     bool fused_inject = false; // enc fc+norm runs inside the injection graph, no host round-trip for g
+    bool window_prefill = false;
 
     int32_t ring_row_width = 0; // g rows (n_embd_dec), or raw feature rows (n_embd_enc) when fused
 
@@ -1064,6 +1066,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             LOG_INF("%s: - drafter fused inject: on\n", __func__);
         }
 
+        if (const char * env = std::getenv("DFLASH_WINDOW_PREFILL")) {
+            const char * ckpt = std::getenv("LLAMA_CKPT_NO_DFT");
+            window_prefill = std::atoi(env) != 0 && fused_inject && n_window > 0 && full_ctx_min <= 0 &&
+                !(ckpt && std::atoi(ckpt) == 0);
+            LOG_INF("%s: - drafter window prefill: %s\n", __func__, window_prefill ? "on" : "off");
+        }
+
         // in fused mode g never lands on the host, so the window ring keeps the raw feature
         // rows instead and a rebuild replays them through the fused graph (KV at p is a pure
         // function of the injected row at p either way). Costs enc-width ring memory.
@@ -1135,7 +1144,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         selector_reset[seq_id] = true;
         windowed[seq_id] = false; // a new request re-fills the cache; re-compact from the ring
 
-        const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
+        llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
+        if (window_prefill) {
+            pos_max = std::max(pos_max, ring_pos_last[seq_id]);
+        }
         if (pos_max < N - 1) {
             LOG_WRN("%s: ctx_dft pos_max=%d < N-1=%d - process() did not run on every prefill ubatch. "
                     "Drafts may degrade.\n",
@@ -1185,6 +1197,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // non-causal decode requires n_ubatch >= n_tokens, so chunk like process() does
         const int32_t cap = (int32_t) llama_n_ubatch(params.ctx_dft);
         batch_inject.n_tokens = 0;
+        int32_t n_rebuilt = 0;
         auto flush = [&]() {
             if (batch_inject.n_tokens == 0) {
                 return;
@@ -1201,6 +1214,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 return; // stale rows from a rejected draft, purged on the next process()
             }
             const int32_t i = batch_inject.n_tokens++;
+            ++n_rebuilt;
             std::memcpy(batch_inject.embd + (size_t) i * ring_row_width, fr.row.data(), (size_t) ring_row_width * sizeof(float));
             batch_inject.pos[i]       = fr.pos;
             batch_inject.n_seq_id[i]  = 1;
@@ -1220,11 +1234,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         flush();
         windowed[seq_id] = true;
-        SPC_DBG("rebuilt drafter cache for seq %d: sink=%zu window=%zu n_past=%d\n",
-                (int) seq_id, ring_sink[seq_id].size(), ring_win[seq_id].size(), (int) n_past);
+        SPC_DBG("rebuilt drafter cache for seq %d: sink=%zu window=%zu n_past=%d injected=%d\n",
+                (int) seq_id, ring_sink[seq_id].size(), ring_win[seq_id].size(), (int) n_past, n_rebuilt);
     }
 
     bool process(const llama_batch & batch_in) override {
+        return process(batch_in, false);
+    }
+
+    bool process(const llama_batch & batch_in, bool is_prompt) override {
         if (batch_in.n_tokens <= 0) {
             return true;
         }
@@ -1327,6 +1345,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
             }
 
+            // Short prompts can reuse restored KV without a saved ring. Keep their positions eager.
+            bool defer = window_prefill && is_prompt;
+            for (int32_t i = 0; defer && i < n_chunk; ++i) {
+                defer = batch_inject.pos[i] >= n_sink + n_window;
+            }
+            // Keep all ring updates for interrupted prefill and prefix reuse; draft() rebuilds long contexts.
+            if (defer) {
+                for (int32_t i = 0; i < n_chunk; ++i) {
+                    windowed[batch_inject.seq_id[i][0]] = false;
+                }
+                SPC_DBG("deferred %d prompt rows, pos0=%d\n", n_chunk, batch_inject.pos[0]);
+                continue;
+            }
+
             const int64_t t_inj0 = ggml_time_us();
             const int32_t rc = llama_decode(ctx_dft, batch_inject);
             if (rc != 0) {
@@ -1338,6 +1370,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (!async_inject) {
                 llama_synchronize(ctx_dft);
             }
+
+            SPC_DBG("injected %d %s rows, pos0=%d\n", n_chunk, is_prompt ? "prompt" : "verify", batch_inject.pos[0]);
 
             if (n_chunk <= 16) { // generation-size chunks only, keep prefill out of the averages
                 static int64_t t_enc = 0, t_inj = 0, n_prof = 0;
@@ -2933,7 +2967,7 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     }
 }
 
-bool common_speculative_process(common_speculative * spec, const llama_batch & batch) {
+bool common_speculative_process(common_speculative * spec, const llama_batch & batch, bool is_prompt) {
     bool result = true;
 
     if (spec == nullptr) {
@@ -2941,7 +2975,7 @@ bool common_speculative_process(common_speculative * spec, const llama_batch & b
     }
 
     for (auto & impl : spec->impls) {
-        result = result && impl->process(batch);
+        result = result && impl->process(batch, is_prompt);
     }
 
     return result;

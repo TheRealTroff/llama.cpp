@@ -1087,12 +1087,12 @@ static int process_mtmd_chunk(server_slot & slot, mtmd::batch_ptr & mbatch, size
                 // the drafter sees the image embeddings too (its cache must not have a hole). If it cannot ingest
                 // them (2026-09-27: a 3072-token image overflows the windowed draft KV), that is the drafter's
                 // problem, not the request's: note it, keep decoding, and generate this request undrafted.
-                struct cb_state { common_speculative * spec; bool failed; };
-                cb_state cbs = { slot.spec, false };
+                struct cb_state { common_speculative * spec; bool failed; bool is_prompt; };
+                cb_state cbs = { slot.spec, false, slot.task && !slot.task->is_parent() };
                 void * cb_data = &cbs;
                 static auto cb = [](llama_batch batch, void * user_data) {
                     auto * st = static_cast<cb_state *>(user_data);
-                    if (st->spec && !st->failed && !common_speculative_process(st->spec, batch)) {
+                    if (st->spec && !st->failed && !common_speculative_process(st->spec, batch, st->is_prompt)) {
                         st->failed = true;
                     }
                     return 0;
@@ -4326,8 +4326,14 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             bool ok = true;
+            bool is_prompt = true;
+            for (int i = off; i < off + batch_view.n_tokens; ++i) {
+                const auto & token = batch.tokens[i];
+                const auto & task = slots[token.id_slot].task;
+                is_prompt &= token.is_prompt && task && !task->is_parent();
+            }
             queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch_view);
+                ok = common_speculative_process(spec.get(), batch_view, is_prompt);
             });
 
             if (!ok) {
