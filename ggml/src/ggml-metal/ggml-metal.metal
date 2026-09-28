@@ -21417,3 +21417,94 @@ kernel void kernel_turbo_wht(
         out[i*4+3] = f.w;
     }
 }
+
+// Keep the GET_ROWS float dequantization, conditioning and MM half rounding order.
+kernel void kernel_dflash_select_q4_0(
+        constant ggml_metal_kargs_dflash_select & args,
+        device const int * ids,
+        device const float * unary,
+        device const float * hidden,
+        device const block_q4_0 * prev,
+        device const block_q4_0 * next,
+        device const float * first,
+        device float * dst,
+        uint block [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup half a[256*16];
+    threadgroup half p[256];
+    threadgroup half bt[64];
+    threadgroup float sums[128];
+    threadgroup float scores[16];
+    threadgroup int selected;
+    const int width = args.width;
+    device float * out = dst + block*width*args.stride;
+    for (int i = lane; i < args.stride; i += 32) {
+        out[i] = 0.0f;
+    }
+    if (lane < 16) {
+        scores[lane] = first[block*16+lane];
+    }
+    for (int pos = 1; pos < width; ++pos) {
+        for (int i = 272+lane; i < args.stride; i += 32) {
+            out[pos*args.stride+i] = 0.0f;
+        }
+        const int offset = (block*width+pos)*16;
+        if (pos > 1) {
+            const int pred = ids[offset-16+selected];
+            if (lane < 16) {
+                float4x4 f;
+                dequantize_q4_0(prev + pred*8 + lane/2, lane%2, f);
+                for (int j = 0; j < 16; ++j) {
+                    const int k = lane*16+j;
+                    p[k] = half(f[j/4][j%4]*hidden[(block*width+pos)*256+k]);
+                }
+            }
+            const int id = ids[offset+lane/2];
+            for (int ib = 0; ib < 8; ++ib) {
+                float4x4 f;
+                dequantize_q4_0(next + id*8 + ib, lane%2, f);
+                for (int j = 0; j < 16; ++j) {
+                    a[(ib*32+(lane%2)*16+j)*16+lane/2] = half(f[j/4][j%4]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            simdgroup_float8x8 c1 = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            for (int k = 0; k < 256; k += 8) {
+                bt[lane] = p[k+lane%8];
+                bt[lane+32] = p[k+lane%8];
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_half8x8 ma0, ma1, mb;
+                simdgroup_load(ma0, a+k*16, 16, 0, false);
+                simdgroup_load(ma1, a+k*16+8, 16, 0, false);
+                simdgroup_load(mb, bt, 8, 0, false);
+                simdgroup_multiply_accumulate(c0, mb, ma0, c0);
+                simdgroup_multiply_accumulate(c1, mb, ma1, c1);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            simdgroup_store(c0, sums, 16, 0, false);
+            simdgroup_store(c1, sums+8, 16, 0, false);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane < 16) {
+                scores[lane] = sums[lane]+unary[offset+lane];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0) {
+            int best = 0;
+            for (int j = 1; j < 16; ++j) {
+                if (scores[j] > scores[best]) {
+                    best = j;
+                }
+            }
+            selected = best;
+        }
+        if (lane < 16) {
+            out[pos*args.stride+lane] = float(ids[offset+lane]);
+        }
+        for (int i = lane; i < 256; i += 32) {
+            out[pos*args.stride+16+i] = scores[i%16];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

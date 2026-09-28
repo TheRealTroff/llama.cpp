@@ -12148,3 +12148,50 @@ void ggml_compute_forward_turbo_wht(const ggml_compute_params * params, ggml_ten
         ggml_turbo_wht_group(y + g*128, direction);
     }
 }
+
+// CPU reference for the Metal selector's half-input score contract.
+void ggml_compute_forward_dflash_select(const ggml_compute_params * params, ggml_tensor * dst) {
+    const int width = dst->ne[1], blocks = dst->ne[2], stride = dst->ne[0];
+    const auto * ids = (const int32_t *) dst->src[0]->data;
+    const auto * unary = (const float *) dst->src[1]->data;
+    const auto * hidden = (const float *) dst->src[2]->data;
+    const auto * first = (const float *) dst->src[5]->data;
+    for (int b = params->ith; b < blocks; b += params->nth) {
+        float * out = (float *) dst->data + b*width*stride;
+        std::fill(out, out + width*stride, 0.0f);
+        int selected = 0;
+        float p[256], n[256], scores[16];
+        for (int pos = 1; pos < width; ++pos) {
+            const int offset = (b*width + pos)*16;
+            if (pos == 1) {
+                std::copy(first + b*16, first + (b+1)*16, scores);
+            } else {
+                const int pred = ids[offset - 16 + selected];
+                dequantize_row_q4_0((const block_q4_0 *) ((const char *) dst->src[3]->data + pred*dst->src[3]->nb[1]), p, 256);
+                for (int k = 0; k < 256; ++k) {
+                    p[k] = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(p[k]*hidden[(b*width+pos)*256+k]));
+                }
+                for (int j = 0; j < 16; ++j) {
+                    dequantize_row_q4_0((const block_q4_0 *) ((const char *) dst->src[4]->data + ids[offset+j]*dst->src[4]->nb[1]), n, 256);
+                    float sum = 0.0f;
+                    for (int k = 0; k < 256; ++k) {
+                        sum += p[k]*GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(n[k]));
+                    }
+                    scores[j] = sum + unary[offset+j];
+                }
+            }
+            selected = 0;
+            for (int j = 1; j < 16; ++j) {
+                if (scores[j] > scores[selected]) {
+                    selected = j;
+                }
+            }
+            for (int j = 0; j < 16; ++j) {
+                out[pos*stride+j] = ids[offset+j];
+            }
+            for (int j = 0; j < 256; ++j) {
+                out[pos*stride+16+j] = scores[j%16];
+            }
+        }
+    }
+}

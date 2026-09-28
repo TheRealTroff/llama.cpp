@@ -1,6 +1,11 @@
 #ifndef GGML_METAL_IMPL
 #define GGML_METAL_IMPL
 
+typedef struct {
+    int32_t width;
+    int32_t stride;
+} ggml_metal_kargs_dflash_select;
+
 // kernel parameters for mat-mat threadgroups
 //
 // TODO: become function constants

@@ -1171,6 +1171,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_argsort(ctx, idx);
             } break;
+        case GGML_OP_DFLASH_SELECT:
+            {
+                n_fuse = ggml_metal_op_dflash_select(ctx, idx);
+            } break;
         case GGML_OP_TOP_K:
             {
                 n_fuse = ggml_metal_op_top_k(ctx, idx);
@@ -8006,5 +8010,20 @@ int ggml_metal_op_count_equal(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, nth, 1, 1);
     }
 
+    return 1;
+}
+
+int ggml_metal_op_dflash_select(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+    auto enc = ctx->enc;
+    auto pipeline = ggml_metal_library_get_pipeline_dflash_select(ctx->lib);
+    ggml_metal_kargs_dflash_select args = { (int32_t) op->ne[1], (int32_t) op->ne[0] };
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+    for (int i = 0; i < 6; ++i) {
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[i]), i+1);
+    }
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 7);
+    ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[2], 1, 1, 32, 1, 1);
     return 1;
 }

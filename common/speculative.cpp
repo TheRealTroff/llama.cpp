@@ -1394,6 +1394,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
 
+        if (is_dflash2) {
+            static const bool enabled = getenv("DFLASH_SELECTOR_PATH") && atoi(getenv("DFLASH_SELECTOR_PATH"));
+            bool greedy = enabled;
+            for (const auto & dp : dparams) {
+                if (dp.drafting && dp.temperature > 0.0f) {
+                    greedy = false;
+                }
+            }
+            llama_set_dflash_selector_path(ctx_dft, greedy);
+        }
+
         // decode all sequence's noise block in a single batch
         const int64_t t_dec0 = ggml_time_us();
         int ret = llama_decode(ctx_dft, batch);
@@ -1460,10 +1471,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 static const bool conf_log = getenv("DFLASH_CONF_LOG") && atoi(getenv("DFLASH_CONF_LOG"));
                 std::string conf;
 
+                static const bool audit = getenv("DFLASH_SELECTOR_AUDIT") && atoi(getenv("DFLASH_SELECTOR_AUDIT"));
+                uint64_t score_hash = 1469598103934665603ULL;
                 int32_t predecessor = 0;
                 for (int32_t i = 1; i < n_block_tokens; ++i) {
                     const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
                     const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
+                    if (audit) {
+                        for (int k = 0; k < selector_top_k; ++k) {
+                            uint32_t word;
+                            memcpy(&word, scores+k, sizeof(word));
+                            score_hash ^= word;
+                            score_hash *= 1099511628211ULL;
+                        }
+                    }
 
                     if (conf_log || dp.conf) {
                         float s1 = -INFINITY, s2 = -INFINITY;
@@ -1510,6 +1531,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                                 std::max_element(scores, scores + selector_top_k));
                         result.push_back((llama_token) row[predecessor]);
                     }
+                }
+
+                if (audit) {
+                    std::string ids;
+                    for (auto id : result) {
+                        ids += string_format("%s%d", ids.empty() ? "" : ",", (int) id);
+                    }
+                    LOG_INF("dflash-selector-audit seq=%d temp=%.3f scores=%016llx ids=%s\n",
+                            (int) seq_id, dp.temperature, (unsigned long long) score_hash, ids.c_str());
                 }
 
                 if (conf_log) {

@@ -1150,6 +1150,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "TIMESTEP_EMBEDDING",
     "ARGSORT",
     "TOP_K",
+    "DFLASH_SELECT",
     "LEAKY_RELU",
     "TRI",
     "FILL",
@@ -1190,7 +1191,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "TURBO_WHT",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1267,6 +1268,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "timestep_embedding(timesteps, dim, max_period)",
     "argsort(x)",
     "top_k(x)",
+    "dflash_select(x)",
     "leaky_relu(x)",
     "tri(x)",
     "fill(x, c)",
@@ -1307,7 +1309,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "turbo_wht(x)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5470,6 +5472,29 @@ struct ggml_tensor * ggml_argsort_top_k(
                    result->nb[1], result->nb[2], result->nb[3],
                 0);
 
+    return result;
+}
+
+struct ggml_tensor * ggml_dflash_select(
+        struct ggml_context * ctx, struct ggml_tensor * ids, struct ggml_tensor * unary,
+        struct ggml_tensor * hidden, struct ggml_tensor * prev, struct ggml_tensor * next,
+        struct ggml_tensor * first, int64_t n_embd) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] == 16 && ids->ne[3] == 1);
+    GGML_ASSERT(ids->ne[1] >= 2 && ids->ne[1] <= 8 && n_embd >= 272);
+    GGML_ASSERT(unary->type == GGML_TYPE_F32 && ggml_are_same_shape(ids, unary));
+    GGML_ASSERT(hidden->type == GGML_TYPE_F32 && hidden->ne[0] == 256);
+    GGML_ASSERT(hidden->ne[1] == ids->ne[1] && hidden->ne[2] == ids->ne[2] && hidden->ne[3] == 1);
+    GGML_ASSERT(prev->type == next->type && prev->type == GGML_TYPE_Q4_0);
+    GGML_ASSERT(ggml_are_same_shape(prev, next) && ggml_is_matrix(prev) && prev->ne[0] == 256);
+    GGML_ASSERT(first->type == GGML_TYPE_F32 && first->ne[0] == 16 && first->ne[1] == ids->ne[2]);
+    GGML_ASSERT(ggml_is_matrix(first));
+    struct ggml_tensor * src[] = { ids, unary, hidden, prev, next, first };
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, ids->ne[1], ids->ne[2]);
+    result->op = GGML_OP_DFLASH_SELECT;
+    for (int i = 0; i < 6; ++i) {
+        GGML_ASSERT(ggml_is_contiguous(src[i]));
+        result->src[i] = src[i];
+    }
     return result;
 }
 

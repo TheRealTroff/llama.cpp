@@ -754,6 +754,34 @@ void llama_model_dflash::graph<is_enc>::build_post_sampling() const {
             tokens_per_block * tokens->nb[0], 0);
     anchor_ids = ggml_cont_1d(ctx0, anchor_ids, n_blocks);
 
+    const bool default_mm = (!getenv("GGML_MM_MIN") || atoi(getenv("GGML_MM_MIN")) == 8) &&
+                            (!getenv("GGML_MV_EXT_MAX") || atoi(getenv("GGML_MV_EXT_MAX")) == 8);
+    if (cparams.dflash_selector_path && default_mm && rank == 256 && top_k == 16 && block_size >= 2 &&
+            tokens_per_block == block_size && block_size <= 8 &&
+            model.dflash_selector_prev->type == GGML_TYPE_Q4_0 && model.dflash_selector_next->type == GGML_TYPE_Q4_0) {
+        ggml_tensor * successor = ggml_get_rows(ctx0, model.dflash_selector_next,
+                ggml_reshape_1d(ctx0, candidate_ids[1], top_k*n_blocks));
+        successor = ggml_reshape_3d(ctx0, successor, rank, top_k, n_blocks);
+        ggml_tensor * predecessor = ggml_get_rows(ctx0, model.dflash_selector_prev, anchor_ids);
+        predecessor = ggml_reshape_3d(ctx0, predecessor, rank, 1, n_blocks);
+        ggml_tensor * hidden_pos = ggml_cont(ctx0, ggml_view_2d(ctx0, hidden, rank, n_blocks,
+                tokens_per_block*hidden->nb[1], hidden->nb[1]));
+        hidden_pos = ggml_reshape_3d(ctx0, hidden_pos, rank, 1, n_blocks);
+        ggml_tensor * conditioned = ggml_mul(ctx0, predecessor, ggml_repeat(ctx0, hidden_pos, predecessor));
+        ggml_tensor * first = ggml_reshape_2d(ctx0, ggml_mul_mat(ctx0, successor, conditioned), top_k, n_blocks);
+        first = ggml_add(ctx0, first, unary_logits[1]);
+        ggml_tensor * path = ggml_dflash_select(ctx0,
+                ggml_reshape_3d(ctx0, candidates, top_k, block_size, n_blocks),
+                ggml_reshape_3d(ctx0, unary, top_k, block_size, n_blocks),
+                ggml_reshape_3d(ctx0, hidden, rank, block_size, n_blocks),
+                model.dflash_selector_prev, model.dflash_selector_next, first, n_embd);
+        path = ggml_reshape_2d(ctx0, path, n_embd, block_size*n_blocks);
+        cb(path, "dflash2_path", -1);
+        res->t_h_nextn = path;
+        ggml_build_forward_expand(gf, path);
+        return;
+    }
+
     ggml_tensor * packed = ggml_fill(ctx0,
             ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, 1, n_blocks), 0.0f);
 

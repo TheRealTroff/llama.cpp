@@ -577,6 +577,7 @@ extern "C" {
         GGML_OP_TIMESTEP_EMBEDDING,
         GGML_OP_ARGSORT,
         GGML_OP_TOP_K,
+        GGML_OP_DFLASH_SELECT,
         GGML_OP_LEAKY_RELU,
         GGML_OP_TRI,
         GGML_OP_FILL,
@@ -2424,6 +2425,14 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             enum ggml_sort_order  order);
+
+    // Greedy DFlash selector, rank 256/top 16. First-position scores retain the caller's MV arithmetic.
+    // Inputs: ids/unary [16, width, blocks], hidden [256, width, blocks], prev/next [256, vocab], first [16, blocks].
+    // Output: legacy [n_embd, width, blocks], selected scores repeated across all predecessor rows.
+    GGML_API struct ggml_tensor * ggml_dflash_select(
+            struct ggml_context * ctx, struct ggml_tensor * ids, struct ggml_tensor * unary,
+            struct ggml_tensor * hidden, struct ggml_tensor * prev, struct ggml_tensor * next,
+            struct ggml_tensor * first, int64_t n_embd);
 
     // similar to ggml_top_k but implemented as `argsort` + `view`
     GGML_API struct ggml_tensor * ggml_argsort_top_k(

@@ -1636,6 +1636,13 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
 
+void llama_context::set_dflash_selector_path(bool value) {
+    if (cparams.dflash_selector_path != value) {
+        LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+    }
+    cparams.dflash_selector_path = value;
+}
+
 void llama_context::set_dflash_inject_wide(bool value) {
     cparams.dflash_inject_wide = value;
 
@@ -4357,6 +4364,10 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+void llama_set_dflash_selector_path(llama_context * ctx, bool value) {
+    ctx->set_dflash_selector_path(value);
 }
 
 void llama_set_dflash_inject_wide(llama_context * ctx, bool value) {
