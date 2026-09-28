@@ -312,6 +312,9 @@ static bool llama_trace_cb_eval(struct ggml_tensor * t, bool ask, void * user_da
     auto & st = llama_trace();
     if (!st.enabled || !st.f_idx) return true;
     if (t->op == GGML_OP_NONE) return false; // weights / inputs are not nodes anyway
+    static const bool inject_only = getenv("DFLASH_INJECT_TRACE") && atoi(getenv("DFLASH_INJECT_TRACE"));
+    if (inject_only && strcmp(t->name, "fc_out") != 0 && strcmp(t->name, "enc_norm_out") != 0 &&
+        strncmp(t->name, "Kcur_injected-", 14) != 0 && strncmp(t->name, "Vcur_injected-", 14) != 0) return false;
     const size_t nbytes = ggml_nbytes(t);
     if (nbytes > st.max_bytes) return false;
     const int il = llama_trace_layer(t);
@@ -4801,4 +4804,26 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+bool llama_dflash_can_inject_prefix(const llama_context * ctx) {
+    const auto & model = ctx->get_model();
+    if (model.arch != LLM_ARCH_DFLASH || model.layers.size() != 5 || !model.fc ||
+        model.fc->type != GGML_TYPE_Q4_0_SOA || model.fc->ne[0] != 25600 || model.fc->ne[1] != 5120) {
+        return false;
+    }
+    auto metal = [](const ggml_tensor * t) {
+        return t && t->buffer && strncmp(ggml_backend_buffer_name(t->buffer), "MTL", 3) == 0;
+    };
+    if (!metal(model.fc)) {
+        return false;
+    }
+    for (const auto & layer : model.layers) {
+        for (const auto * t : { layer.wk, layer.wv }) {
+            if (!metal(t) || t->type != GGML_TYPE_Q4_0 || t->ne[0] != 5120 || t->ne[1] != 1024) {
+                return false;
+            }
+        }
+    }
+    return true;
 }

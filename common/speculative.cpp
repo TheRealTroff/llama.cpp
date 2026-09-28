@@ -958,6 +958,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool async_inject = false;
     bool fused_inject = false; // enc fc+norm runs inside the injection graph, no host round-trip for g
 
+    bool prefix_capable = false;
+    bool prefix_stats = false;
+    uint64_t process_rows = 0, injected_rows = 0, small_rows = 0, small_injected_rows = 0;
+
     int32_t ring_row_width = 0; // g rows (n_embd_dec), or raw feature rows (n_embd_enc) when fused
 
     struct feat_row {
@@ -1069,6 +1073,28 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // function of the injected row at p either way). Costs enc-width ring memory.
         ring_row_width = fused_inject ? n_embd_enc : n_embd_dec;
 
+        // Pin the measured Metal arithmetic and cache format; other configurations stay eager.
+        auto env_is = [](const char * name, const char * value) {
+            const char * env = getenv(name);
+            return env && strcmp(env, value) == 0;
+        };
+        prefix_capable = is_dflash2 && fused_inject && llama_dflash_can_inject_prefix(ctx_dft) &&
+                         this->params.cache_type_k == GGML_TYPE_F16 && this->params.cache_type_v == GGML_TYPE_F16 &&
+                         env_is("GGML_MM_SKINNY", "6") && env_is("GGML_MM_SKINNY_BSPLIT", "2") &&
+                         env_is("GGML_MV_REPACK", "1") && env_is("GGML_MV_NC", "2");
+        for (const char * name : { "GGML_MV_NC_SMALL", "GGML_MM_SKINNY_MAX", "GGML_MM_SKINNY_N16",
+                "GGML_MV_EXT_MAX", "GGML_MV_EXT_NSG", "GGML_MV_EXT_NXPSG", "GGML_MV_EXT_NR0",
+                "GGML_MV_SOA_W4_K1", "GGML_MV_SOA_W4_R2", "GGML_MV_SOA_W4_R3", "GGML_MV_SOA_W3_K1" }) {
+            if (getenv(name)) {
+                prefix_capable = false;
+            }
+        }
+
+        prefix_stats = getenv("DFLASH_ACCEPTED_INJECT_STATS") && atoi(getenv("DFLASH_ACCEPTED_INJECT_STATS"));
+        if (getenv("DFLASH_ACCEPTED_INJECT")) {
+            LOG_INF("%s: - accepted-prefix capability: %d\n", __func__, (int) prefix_capable);
+        }
+
         // fused mode carries encoder-width feature rows; process() chunks by n_ubatch
         batch_inject = fused_inject
             ? llama_batch_init(llama_n_ubatch(ctx_dft), n_embd_enc, n_seq)
@@ -1106,6 +1132,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     ~common_speculative_impl_draft_dflash() override {
+        if (prefix_stats) {
+            LOG_INF("inject-summary: total=%llu injected=%llu avoided=%llu small_total=%llu small_injected=%llu\n",
+                    (unsigned long long) process_rows, (unsigned long long) injected_rows,
+                    (unsigned long long) (process_rows - injected_rows),
+                    (unsigned long long) small_rows, (unsigned long long) small_injected_rows);
+        }
         auto * ctx_dft = this->params.ctx_dft;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
             if (backend_chains[seq_id] == nullptr) {
@@ -1181,6 +1213,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             llama_memory_seq_rm(mem, seq_id, n_sink, n_past - n_window);
             return;
         }
+        static const bool ring_trace = getenv("DFLASH_INJECT_RING_TRACE") && atoi(getenv("DFLASH_INJECT_RING_TRACE"));
+        if (ring_trace) {
+            uint64_t hash = 1469598103934665603ULL;
+            int32_t count = 0;
+            auto observe = [&](const feat_row & fr) {
+                if (fr.pos < n_past) {
+                    hash = (hash ^ (uint32_t) fr.pos) * 1099511628211ULL;
+                    ++count;
+                }
+            };
+            for (const auto & fr : ring_sink[seq_id]) { observe(fr); }
+            for (const auto & fr : ring_win[seq_id]) { if (fr.pos >= n_sink) { observe(fr); } }
+            LOG_INF("inject-ring: seq=%d past=%d count=%d positions=%016llx\n",
+                    seq_id, n_past, count, (unsigned long long) hash);
+        }
         llama_memory_seq_rm(mem, seq_id, -1, -1);
         // non-causal decode requires n_ubatch >= n_tokens, so chunk like process() does
         const int32_t cap = (int32_t) llama_n_ubatch(params.ctx_dft);
@@ -1225,9 +1272,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     bool process(const llama_batch & batch_in) override {
+        return process_prefix(batch_in, batch_in.n_tokens);
+    }
+
+    bool process_prefix(const llama_batch & batch_in, int32_t n_keep) {
         if (batch_in.n_tokens <= 0) {
             return true;
         }
+        GGML_ASSERT(n_keep > 0 && n_keep <= batch_in.n_tokens);
+        GGML_ASSERT(n_keep == batch_in.n_tokens || (fused_inject && batch_in.n_tokens <= (int32_t) llama_n_ubatch(params.ctx_dft)));
 
         // Target prefill may contain token IDs or multimodal embeddings. Both
         // produce the target-layer features used to seed the draft KV cache, so
@@ -1327,12 +1380,42 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
             }
 
+            // Keep the full ring history, including rejected rows and their evictions.
+            if (n_keep < n_tokens) {
+                batch_inject.n_tokens = n_keep;
+            }
             const int64_t t_inj0 = ggml_time_us();
             const int32_t rc = llama_decode(ctx_dft, batch_inject);
             if (rc != 0) {
                 LOG_ERR("%s: llama_decode(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                         __func__, rc, (int) n_chunk, (int) offset);
                 return false;
+            }
+            // Diagnostic replay only: compare the same feature prefix at every width, then restore.
+            static const bool probe = getenv("DFLASH_INJECT_PROBE") && atoi(getenv("DFLASH_INJECT_PROBE"));
+            static bool probed[9] = {};
+            if (probe && fused_inject && (n_chunk == 4 || n_chunk == 8) && !probed[n_chunk]) {
+                probed[n_chunk] = true;
+                llama_synchronize(ctx_dft);
+                for (int32_t width = 1; width < n_chunk; ++width) {
+                    for (int32_t i = 0; i < n_chunk; ++i) {
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), batch_inject.seq_id[i][0], batch_inject.pos[i], -1);
+                    }
+                    batch_inject.n_tokens = width;
+                    LOG_INF("inject-probe: full=%d prefix=%d pos=%d\n", n_chunk, width, batch_inject.pos[0]);
+                    if (llama_decode(ctx_dft, batch_inject) != 0) {
+                        return false;
+                    }
+                    llama_synchronize(ctx_dft);
+                }
+                for (int32_t i = 0; i < n_chunk; ++i) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), batch_inject.seq_id[i][0], batch_inject.pos[i], -1);
+                }
+                batch_inject.n_tokens = n_chunk;
+                if (llama_decode(ctx_dft, batch_inject) != 0) {
+                    return false;
+                }
+                llama_synchronize(ctx_dft);
             }
             // The server may switch contexts before the next draft decode.
             if (!async_inject) {
@@ -1351,6 +1434,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        if (prefix_stats) {
+            process_rows += n_tokens;
+            injected_rows += n_keep;
+            if (n_tokens <= 8) {
+                small_rows += n_tokens;
+                small_injected_rows += n_keep;
+            }
+        }
         return true;
     }
 
@@ -2945,6 +3036,26 @@ bool common_speculative_process(common_speculative * spec, const llama_batch & b
     }
 
     return result;
+}
+
+bool common_speculative_can_process_prefix(common_speculative * spec, int32_t n_tokens) {
+    if (!spec || spec->impls.size() != 1 || spec->impls[0]->type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) {
+        return false;
+    }
+    auto * impl = static_cast<common_speculative_impl_draft_dflash *>(spec->impls[0].get());
+    return impl->prefix_capable && (n_tokens == 4 || n_tokens == 8) &&
+           n_tokens <= (int32_t) llama_n_ubatch(impl->params.ctx_dft);
+}
+
+bool common_speculative_process_prefix(common_speculative * spec, const llama_batch & batch, int32_t n_keep) {
+    GGML_ASSERT(common_speculative_can_process_prefix(spec, batch.n_tokens));
+    // Only width pairs with the same measured arithmetic are eligible.
+    const bool compact = (batch.n_tokens == 4 && n_keep == 3) || (batch.n_tokens == 8 && (n_keep == 6 || n_keep == 7));
+    const int32_t n_inject = compact ? n_keep : batch.n_tokens;
+    LOG_DBG("inject-prefix: total=%d keep=%d inject=%d avoided=%d pos=%d\n",
+            batch.n_tokens, n_keep, n_inject, batch.n_tokens - n_inject, batch.pos[0]);
+    auto * impl = static_cast<common_speculative_impl_draft_dflash *>(spec->impls[0].get());
+    return impl->process_prefix(batch, n_inject);
 }
 
 void common_speculative_draft(common_speculative * spec) {

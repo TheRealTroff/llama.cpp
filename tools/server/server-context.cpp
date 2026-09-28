@@ -3354,12 +3354,13 @@ private:
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            llama_seq_id deferred_seq = -1;
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch_view = batch.get_view(off, n_tokens);
-                bool ok = decode(n_batch, off, batch_view);
+                bool ok = decode(n_batch, off, batch_view, deferred_seq);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -3382,7 +3383,7 @@ private:
 
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
-                post_decode(n_tokens, off, batch_view);
+                post_decode(n_tokens, off, batch_view, deferred_seq);
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
@@ -4212,9 +4213,37 @@ private:
         }
     }
 
+    llama_seq_id inject_prefix_sequence(int32_t off, const llama_batch & view) {
+        static const bool enabled = getenv("DFLASH_ACCEPTED_INJECT") && atoi(getenv("DFLASH_ACCEPTED_INJECT"));
+        if (!enabled || !common_speculative_can_process_prefix(spec.get(), view.n_tokens) ||
+            !view.token || view.embd || !view.pos || !view.n_seq_id || !view.seq_id || !view.logits) {
+            return -1;
+        }
+        for (const auto & slot : slots) {
+            if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() || slot.spec_is_replay || !slot.lora.empty() ||
+                slot.task->params.sampling.temp != 0.0f || slot.spec_draft.size() + 1 != (size_t) view.n_tokens ||
+                slot.spec_i_batch.size() != (size_t) view.n_tokens) {
+                continue;
+            }
+            if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                !(ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && slot.spec_draft.size() <= llama_n_rs_seq(ctx_tgt))) {
+                continue;
+            }
+            bool complete = true;
+            for (int32_t i = 0; i < view.n_tokens; ++i) {
+                complete &= slot.spec_i_batch[i] == off + i && view.n_seq_id[i] == 1 &&
+                            view.seq_id[i][0] == slot.id && view.logits[i] && view.pos[i] == view.pos[0] + i;
+            }
+            if (complete) {
+                return slot.id;
+            }
+        }
+        return -1;
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
-    bool decode(int32_t & n_batch, int32_t off, llama_batch & batch_view) {
+    bool decode(int32_t & n_batch, int32_t off, llama_batch & batch_view, llama_seq_id & deferred_seq) {
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
 
         metrics_pre_decode();
@@ -4324,7 +4353,8 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec) {
+        deferred_seq = inject_prefix_sequence(off, batch_view);
+        if (spec && deferred_seq < 0) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch_view);
@@ -4364,7 +4394,7 @@ private:
         return true;
     }
 
-    void post_decode(int32_t n_batch_tokens, int32_t off, llama_batch & batch_view) {
+    void post_decode(int32_t n_batch_tokens, int32_t off, llama_batch & batch_view, llama_seq_id deferred_seq) {
         // for checking if a given batch index is inside batch_view
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
@@ -4530,6 +4560,11 @@ private:
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                         }
 
+                        // Preserve the original ring and error path if this fallback ever becomes eligible.
+                        if (deferred_seq == slot.id && !common_speculative_process(spec.get(), batch_view)) {
+                            throw std::runtime_error("failed to process speculative batch");
+                        }
+
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
@@ -4556,6 +4591,11 @@ private:
 
                 if (trace > 0) {
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
+                }
+
+                if (deferred_seq == slot.id &&
+                    !common_speculative_process_prefix(spec.get(), batch_view, (int32_t) accepted.size())) {
+                    throw std::runtime_error("failed to process speculative prefix");
                 }
 
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
