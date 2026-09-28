@@ -655,6 +655,28 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         inpL = cur;
     }
 
+    static const bool prune_anchor = []() {
+        const char * env = std::getenv("DFLASH_ANCHOR_HEAD_PRUNE");
+        return env && std::atoi(env) != 0;
+    }();
+    const int64_t n_blocks = ubatch.n_seqs_unq;
+    const int64_t tokens_per_block = n_blocks > 0 ? n_tokens / n_blocks : 0;
+    // Keep output-bearing and reservation graphs on the full-row path.
+    if (prune_anchor && model.dflash_selector_hidden && !model.dspark_markov_w1 &&
+            n_outputs == 0 && !cparams.embeddings && cparams.embeddings_nextn &&
+            !cparams.embeddings_nextn_masked && samplers.empty() && n_blocks > 0 && n_blocks <= 2 &&
+            n_tokens % n_blocks == 0 && (tokens_per_block == 4 || tokens_per_block == 8) &&
+            tokens_per_block <= hparams.dflash_block_size &&
+            (n_blocks == 1 || (ubatch.equal_seqs() && ubatch.n_seqs == n_blocks))) {
+        // All token mixing is complete. Drop the anchor from each sequence block.
+        inpL = ggml_cont_2d(ctx0, ggml_view_3d(ctx0, inpL, n_embd, tokens_per_block - 1, n_blocks,
+                    inpL->nb[1], tokens_per_block * inpL->nb[1], inpL->nb[1]),
+                n_embd, n_tokens - n_blocks);
+        cb(inpL, "dflash2_terminal_masks", -1);
+        LLAMA_LOG_DEBUG("dflash2 anchor head prune: tokens=%lld blocks=%lld rows=%lld outputs=%lld\n",
+                (long long) n_tokens, (long long) n_blocks, (long long) inpL->ne[1], (long long) n_outputs);
+    }
+
     ggml_tensor * cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
 
@@ -722,7 +744,6 @@ void llama_model_dflash::graph<is_enc>::build_post_sampling() const {
     const int64_t rank     = hparams.dflash_selector_rank;
     const int64_t n_blocks = ubatch.n_seqs_unq;
     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
-    GGML_ASSERT(res->t_logits->ne[1] == n_tokens);
     ggml_tensor * tokens = res->get_inp_tokens();
     if (!tokens) {
         return;
@@ -730,25 +751,31 @@ void llama_model_dflash::graph<is_enc>::build_post_sampling() const {
 
     const int64_t tokens_per_block = n_tokens / n_blocks;
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
+    const int64_t n_rows = res->t_logits->ne[1];
+    const int64_t anchor_offset = n_rows == n_tokens ? 0 : 1;
+    const int64_t rows_per_block = tokens_per_block - anchor_offset;
+    GGML_ASSERT(n_rows == rows_per_block * n_blocks);
     ggml_tensor * candidates = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
+    cb(candidates, "dflash2_candidates", -1);
+    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_rows);
     ggml_tensor * unary = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_rows);
 
     std::vector<ggml_tensor *> candidate_ids(block_size);
     std::vector<ggml_tensor *> unary_logits(block_size);
     for (int64_t pos = 1; pos < block_size; ++pos) {
         candidate_ids[pos] = ggml_cont_2d(ctx0,
                 ggml_view_2d(ctx0, candidates, top_k, n_blocks,
-                    tokens_per_block * candidates->nb[1], pos * candidates->nb[1]),
+                    rows_per_block * candidates->nb[1], (pos - anchor_offset) * candidates->nb[1]),
                 top_k, n_blocks);
         unary_logits[pos] = ggml_cont_2d(ctx0,
                 ggml_view_2d(ctx0, unary, top_k, n_blocks,
-                    tokens_per_block * unary->nb[1], pos * unary->nb[1]),
+                    rows_per_block * unary->nb[1], (pos - anchor_offset) * unary->nb[1]),
                 top_k, n_blocks);
     }
 
     ggml_tensor * hidden = build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+    cb(hidden, "dflash2_selector_hidden", -1);
 
     ggml_tensor * anchor_ids = ggml_view_2d(ctx0, tokens, 1, n_blocks,
             tokens_per_block * tokens->nb[0], 0);
@@ -765,7 +792,7 @@ void llama_model_dflash::graph<is_enc>::build_post_sampling() const {
         successor = ggml_reshape_3d(ctx0, successor, rank, top_k, n_blocks);
 
         ggml_tensor * hidden_pos = ggml_cont(ctx0, ggml_view_2d(ctx0, hidden, rank, n_blocks,
-                tokens_per_block * hidden->nb[1], pos * hidden->nb[1]));
+                rows_per_block * hidden->nb[1], (pos - anchor_offset) * hidden->nb[1]));
         hidden_pos = ggml_reshape_3d(ctx0, hidden_pos, rank, 1, n_blocks);
 
         ggml_tensor * predecessor;
