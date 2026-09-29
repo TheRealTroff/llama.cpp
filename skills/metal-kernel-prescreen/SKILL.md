@@ -196,6 +196,15 @@ Forms measured to matter on AGX/g16s (each worth re-trying on any slow inner loo
   the ext r1_4 reader +6% (it already spills 16 B; the wider live ranges cost more than the load count saved) and the
   ext shape knobs (nr0, nsg, nxpsg) found no better point. Prescreen the spill of the incumbent BEFORE porting a
   load-width win between kernel families: a register-bound reader takes stream levers only.
+- **A streaming kernel at 1.2x its byte floor with a flat deletion probe is at the memory/issue crossover: nothing can be
+  ADDED to its loop either** (2026-09-29, `perf/ud-w4-ceiling.md` in the fork): the UD width-4 SoA kernels time the same
+  with their whole compute deleted (156 vs 431 instructions), yet three forms that read the block header instead of the
+  half scale planes (fewer BYTES, fewer load instructions, +16..+24% total instructions, 0 spill) cost +7..+41% per call.
+  "Compute is free" from a deletion probe means the byte floor is right below, not that there is slack above. Prescreen
+  the instruction count of a byte-saving form against the incumbent BEFORE timing it: a form that is not instruction-
+  neutral loses on such a kernel whatever the bytes say. Also: a header shared by the 4 lanes of a quad is cheapest as
+  ONE load in one lane + `simd_shuffle` (form 5), 25-30 points better than a vector load per lane (form 4) - the reverse
+  of the per-lane byte-stream case above; the shuffle rule is about who needs the bytes.
 - **Do not write column streams as `half8 v[NC]` arrays indexed under `#pragma unroll`**
   (same day): templating a measured kernel on the column count with an array form changed
   the codegen - width-4 text shrank 3240 -> 2604, the width-5 instantiation ballooned to

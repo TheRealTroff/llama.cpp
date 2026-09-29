@@ -4280,10 +4280,14 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx, ggml_tensor 
         // reading the half planes (v7 / v3, same arithmetic, 8-16 fewer bytes per superblock; =2 widths 3..5) - perf/ud-w4-ceiling.md
         static const int env_ud_hdr = getenv("GGML_MV_UD_HDR") ? atoi(getenv("GGML_MV_UD_HDR")) : 0;
         const bool ud_hdr = env_ud_hdr && (env_ud_hdr >= 2 ? (ne11 >= 3 && ne11 <= 5) : ne11 == 4);
-        // GGML_MV_UD_HDR_FORM=4 (default): one vector load of the header per row (v8 / v4); 3: scalar byte loads (v7 / v3, the record)
-        static const int env_ud_hdr_form = getenv("GGML_MV_UD_HDR_FORM") ? atoi(getenv("GGML_MV_UD_HDR_FORM")) : 4;
-        const int iq4xs_soa_variant = op->src[0]->type == GGML_TYPE_IQ4_XS_SOA ? (ud_hdr ? (env_ud_hdr_form == 3 ? 7 : 8) : 5) : env_soa_iq4xs;
-        const int kq_soa_variant    = stored_kq ? (ud_hdr && !ud_rem ? (env_ud_hdr_form == 3 ? 3 : 4) : 2) : env_soa_kq;
+        // GGML_MV_UD_HDR_FORM=5 (default): one lane per quad decodes one row's header, shared by simd_shuffle (v9 / v5);
+        // 4: one vector load of the header per row per lane (v8 / v4); 3: scalar byte loads (v7 / v3) - both on record, slower
+        static const int env_ud_hdr_form = getenv("GGML_MV_UD_HDR_FORM") ? atoi(getenv("GGML_MV_UD_HDR_FORM")) : 5;
+        const int iq4xs_soa_variant = op->src[0]->type == GGML_TYPE_IQ4_XS_SOA ? (ud_hdr ? (env_ud_hdr_form == 3 ? 7 : env_ud_hdr_form == 4 ? 8 : 9) : 5) : env_soa_iq4xs;
+        // the q4_K/q5_K header forms lose 7-40% per call (every form: the kernels sit at the memory/issue crossover, the
+        // decode's instructions show 1:1) - routed only with GGML_MV_UD_HDR_KQ=1, for the record; iq4_xs's v9 is the one narrow win
+        static const int env_ud_hdr_kq = getenv("GGML_MV_UD_HDR_KQ") ? atoi(getenv("GGML_MV_UD_HDR_KQ")) : 0;
+        const int kq_soa_variant    = stored_kq ? (ud_hdr && env_ud_hdr_kq && !ud_rem ? (env_ud_hdr_form == 3 ? 3 : env_ud_hdr_form == 4 ? 4 : 5) : 2) : env_soa_kq;
 
         // src1 buffer; the optional f16 conversion of it is encoded below, after the route is known
         ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(op->src[1]);

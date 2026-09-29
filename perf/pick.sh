@@ -64,6 +64,8 @@ PICK_MANIFEST=(
   #     scored identical to the plain file on every KLD statistic under this env (ud-model.md step 15)
   "GGML_MV_SOA_IQ4XS=5|BI|ud|pick|ud-model.md step 6/13"
   "GGML_MV_SOA_KQ=2|BI|ud|pick|ud-model.md step 6/13"
+  "GGML_MV_UD_HDR=1|BI|ud|proposed|ud-w4-ceiling.md (iq4_xs width-4 kernel v9: the scale decoded from the stored header plane once per quad lane + simd_shuffle, 136 instead of 144 B/superblock streamed; per call -0.6..-2.3% at width 4, e2e depth 3 +0.7% x2, sha ce826d8a3cbd canonical on every arm, route proven at -lv 5; adoption = owner - a ~0.5% ceiling)"
+  "GGML_MV_UD_HDR_KQ=1|BI|ud|refused|ud-w4-ceiling.md (the q4_K/q5_K header forms: +7..+41% per call in every form - the kernels sit at the memory/issue crossover, the decode instructions show 1:1; kept routable for the record)"
   # --- decode numerics: half products in the width-4/5 scalar kernels. Same sha as the f32-product arms
   #     on the pick texts. UD line PRICED 2026-09-17 (w6-verify-cliff.md last section): width 4 = the decode-path
   #     base (+0.0003 mean KLD vs bf16), width 5 = 5e-6 / 99.943% same-top pairwise vs it at -b 5. q4 line PRICED

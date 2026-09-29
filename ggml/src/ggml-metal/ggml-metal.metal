@@ -8520,6 +8520,9 @@ void kernel_mul_mv_iq4_xs_soa_impl(
     const device load8 * xv = (const device load8 *)src1;
     const int K8 = args.ne00/8;
 
+    // SM 5: this lane's header row (row0 + (tiisg & 3)) and the first lane of its quad
+    device const uchar * hpl = (device const uchar *)(src0 + (uint64_t)(row0 + ((int)tiisg & 3))*args.nb01 + hoff);
+    const int qbase = (int)tiisg & ~3;
     const half  tbl_h = kvalues_iq4nl_h[tiisg & 15];
     const float tbl_f = kvalues_iq4nl_f[tiisg & 15];
 
@@ -8544,6 +8547,23 @@ void kernel_mul_mv_iq4_xs_soa_impl(
             sf[2] = float(dp2[sb])*float(lp2[blk]);
             sf[3] = float(dp3[sb])*float(lp3[blk]);
             sh[0] = half(sf[0]); sh[1] = half(sf[1]); sh[2] = half(sf[2]); sh[3] = half(sf[3]);
+        } else if (SM == 5) {
+            // quad-shared: lane (tiisg & 3) of the 4-lane quad that shares this block decodes ROW (tiisg & 3)'s header
+            // (one 8-byte load), the four lanes exchange the half scale by simd_shuffle: 1 load + 4 shuffles per pack
+            // instead of the plane form's 4 half loads; the same half the repack wrote (byte-identical to SM 1)
+            const int j = blk & 7;
+            const uint2 h = *((device const uint2 *)(hpl + 8*sb));
+            const half d = as_type<half>((ushort)(h.x & 0xffffu));
+            const uint scales_h = h.x >> 16;
+            const uint sl = (h.y >> (8*(j >> 1))) & 0xffu;
+            const int ls = int((sl >> (4*(j & 1))) & 0xfu) | int(((scales_h >> (2*j)) & 3u) << 4);
+            const half shl = half(float(d)*float(ls - 32));
+            const uint pkl = (uint) as_type<ushort>(shl);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                sh[r] = as_type<half>((ushort) simd_shuffle(pkl, (ushort)(qbase + r)));
+                sf[r] = float(sh[r]);
+            }
         } else if (SM == 4) {
             // the 8-byte header as ONE aligned load per row (the stored row is 152*nsb bytes, the plane at 144*nsb):
             // d | scales_h in .x, scales_l[4] in .y; same expression as kernel_repack_iq4_xs_soah wrote the half plane
@@ -8669,6 +8689,10 @@ IQ4XS_SOA_KERNEL(kernel_mul_mv_iq4_xs_soa_w5_v7, 3, 1, 0, 5, 1)
 IQ4XS_SOA_KERNEL(kernel_mul_mv_iq4_xs_soa_w4_v8, 4, 1, 0, 4, 2)
 IQ4XS_SOA_KERNEL(kernel_mul_mv_iq4_xs_soa_w3_v8, 4, 1, 0, 3, 2)
 IQ4XS_SOA_KERNEL(kernel_mul_mv_iq4_xs_soa_w5_v8, 4, 1, 0, 5, 1)
+// v9: the header decoded once per quad lane and shared by simd_shuffle (1 load + 4 shuffles per pack)
+IQ4XS_SOA_KERNEL(kernel_mul_mv_iq4_xs_soa_w4_v9, 5, 1, 0, 4, 2)
+IQ4XS_SOA_KERNEL(kernel_mul_mv_iq4_xs_soa_w3_v9, 5, 1, 0, 3, 2)
+IQ4XS_SOA_KERNEL(kernel_mul_mv_iq4_xs_soa_w5_v9, 5, 1, 0, 5, 1)
 // ceiling probes of the pick's width-4 kernel (v5): WRONG RESULTS BY DESIGN, GGML_MV_UD_W4_PROBE=ld|dq|wt routes them
 #define IQ4XS_SOA_PROBE_KERNEL(NAME, PROBE) \
 kernel void NAME( \
@@ -8850,6 +8874,9 @@ void kernel_mul_mv_kq_soa_impl(
     const device load8 * xv = (const device load8 *)src1;
     const int K8 = args.ne00/8;
     const int mn_off = 8*nsb;   // SM 0: mn plane after sc plane (bytes); SM 1: m plane after s plane (halves)
+    // SM 5: this lane's header row (row0 + (tiisg & 3)) and the first lane of its quad
+    device const uchar * xpl = (device const uchar *)(src0 + (uint64_t)(row0 + ((int)tiisg & 3))*args.nb01 + xoff);
+    const int qbase = (int)tiisg & ~3;
 
     uint fold = 0; half hf = 0.h;   // PROBE sinks
     for (int p = pstart + (int)tiisg; p < pend; p += 32) {
@@ -8868,7 +8895,30 @@ void kernel_mul_mv_kq_soa_impl(
         half sh[4];
         float sf[4];
         float mf[4];
-        if (SM == 4) {
+        if (SM == 5) {
+            // quad-shared: lane (tiisg & 3) decodes row (tiisg & 3)'s 16-byte header (one load), the quad exchanges the
+            // packed half scale | half min by simd_shuffle: 1 load + 4 shuffles per pack instead of 8 half loads;
+            // the same halves kernel_repack_*_soah wrote into the planes (byte-identical to SM 1)
+            const int j = blk & 7;
+            const uint4 h = *((device const uint4 *)(xpl + 16*sb));
+            const half d    = as_type<half>((ushort)(h.x & 0xffffu));
+            const half dmin = as_type<half>((ushort)(h.x >> 16));
+            const int  jj = j & 3;
+            const uint qy = (h.y >> (8*jj)) & 0xffu;
+            const uint qz = (h.z >> (8*jj)) & 0xffu;
+            const uint qw = (h.w >> (8*jj)) & 0xffu;
+            const uint sc = j < 4 ? (qy & 63u) : ((qw & 0xFu) | ((qy & 0xc0u) >> 2));
+            const uint mn = j < 4 ? (qz & 63u) : ((qw >> 4)   | ((qz & 0xc0u) >> 2));
+            const half shl = half(float(d)*float(sc));
+            const half mfl = half(float(dmin)*float(mn));
+            const uint pkl = (uint) as_type<ushort>(shl) | ((uint) as_type<ushort>(mfl) << 16);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const uint pk = simd_shuffle(pkl, (ushort)(qbase + r));
+                sh[r] = as_type<half>((ushort)(pk & 0xffffu));
+                mf[r] = float(as_type<half>((ushort)(pk >> 16)));
+            }
+        } else if (SM == 4) {
             // the 16-byte block header as ONE aligned load per row (rows are 176/208*nsb bytes, the plane at 160/192*nsb):
             // d | dmin in .x, scales[0..3] .y, [4..7] .z, [8..11] .w - get_scale_min_k4_just2 on registers; the half
             // scale and min are the exact expressions kernel_repack_*_soah wrote into the planes (byte-identical to SM 1)
@@ -9025,6 +9075,13 @@ KQ_SOA_KERNEL(kernel_mul_mv_q4_K_soa_w3_v4, 4, 0, 3, 2)
 KQ_SOA_KERNEL(kernel_mul_mv_q5_K_soa_w3_v4, 4, 1, 3, 2)
 KQ_SOA_KERNEL(kernel_mul_mv_q4_K_soa_w5_v4, 4, 0, 5, 1)
 KQ_SOA_KERNEL(kernel_mul_mv_q5_K_soa_w5_v4, 4, 1, 5, 1)
+// v5: the header decoded once per quad lane and shared by simd_shuffle (1 load + 4 shuffles per pack)
+KQ_SOA_KERNEL(kernel_mul_mv_q4_K_soa_w4_v5, 5, 0, 4, 2)
+KQ_SOA_KERNEL(kernel_mul_mv_q5_K_soa_w4_v5, 5, 1, 4, 2)
+KQ_SOA_KERNEL(kernel_mul_mv_q4_K_soa_w3_v5, 5, 0, 3, 2)
+KQ_SOA_KERNEL(kernel_mul_mv_q5_K_soa_w3_v5, 5, 1, 3, 2)
+KQ_SOA_KERNEL(kernel_mul_mv_q4_K_soa_w5_v5, 5, 0, 5, 1)
+KQ_SOA_KERNEL(kernel_mul_mv_q5_K_soa_w5_v5, 5, 1, 5, 1)
 // ceiling probes of the pick's width-4 kernels (v2): WRONG RESULTS BY DESIGN, GGML_MV_UD_W4_PROBE=ld|dq|wt routes them
 #define KQ_SOA_PROBE_KERNEL(NAME, HB, PROBE) \
 kernel void NAME( \
