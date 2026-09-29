@@ -830,8 +830,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny_so
     // GGML_MM_SKINNY_BSPLIT=1|2: B stage over all 64 threads (2 = float4 loads); perf/skinny-tpr-bsplit.md
     static const int env_bsplit = getenv("GGML_MM_SKINNY_BSPLIT") ? atoi(getenv("GGML_MM_SKINNY_BSPLIT")) : 0;
 
-    snprintf(base, 256, "kernel_mul_mm_skinny_%s_soa_%s", src0_name, ggml_type_name(op->src[1]->type));
-    snprintf(name, 256, "%s_ne12=%d_r2=%d_r3=%d_bsp=%d", base, ne12, r2, r3, env_bsplit);
+    // GGML_MM_SKINNY_DIRECT=N (perf/skinny-direct-mma.md): the direct-A tile (A dequantized into the simdgroup
+    // matrix registers, no sa stage); N = 1 fma form, 2 constant pair table, 3 threadgroup pair table, +10 = B
+    // direct too. The kernel's uint4 pack loads need ne00 % 256 == 0; other shapes keep the staged kernel.
+    static const int env_direct = getenv("GGML_MM_SKINNY_DIRECT") ? atoi(getenv("GGML_MM_SKINNY_DIRECT")) : 0;
+    const bool direct = env_direct > 0 && op->src[0]->type == GGML_TYPE_Q4_0_SOA && op->src[0]->ne[0] % 256 == 0;
+
+    snprintf(base, 256, "kernel_mul_mm_skinny_%s_soa%s_%s", src0_name, direct ? "_direct" : "", ggml_type_name(op->src[1]->type));
+    snprintf(name, 256, "%s_ne12=%d_r2=%d_r3=%d_bsp=%d_dir=%d", base, ne12, r2, r3, env_bsplit, direct ? env_direct : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -842,6 +848,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny_so
         ggml_metal_cv_set_int16(cv, (int16_t) r2,   FC_MUL_MM + 4);
         ggml_metal_cv_set_int16(cv, (int16_t) r3,   FC_MUL_MM + 5);
         ggml_metal_cv_set_int16(cv, (int16_t) env_bsplit, FC_MUL_MM + 8);
+        if (direct) {
+            ggml_metal_cv_set_int16(cv, (int16_t) env_direct, FC_MUL_MM + 13);
+        }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
         ggml_metal_cv_free(cv);
