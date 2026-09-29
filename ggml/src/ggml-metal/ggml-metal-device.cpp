@@ -1066,8 +1066,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_iq4_xs_so
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_iq4_xs_soa_y(ggml_metal_library_t lib, int width, int variant, bool y32) {
     char name[64];
     // widths 3 and 5 exist only for the two constant-table half-product forms (v2 exact, v5 half planar)
-    const int v = width == 4 ? (variant < 1 ? 1 : variant > 6 ? 6 : variant) : (variant >= 5 ? 5 : 2);
+    // 7 = the stored-header form (perf/ud-w4-ceiling.md), widths 3..5, stored IQ4_XS_SOA rows only (ops.cpp asks for it)
+    const int v = (variant == 7 || variant == 8) && width >= 3 && width <= 5 ? variant :
+                  width == 4 ? (variant < 1 ? 1 : variant > 6 ? 6 : variant) : (variant >= 5 ? 5 : 2);
     snprintf(name, sizeof(name), "kernel_mul_mv_iq4_xs_soa_w%d_v%d%s", width, v, (y32 && v == 5 && width >= 3 && width <= 5) ? "_y32" : "");
+    // GGML_MV_UD_W4_PROBE=ld|dq|wt: the pick kernel with its compute / FMAs / activation loads deleted (WRONG RESULTS, perf only)
+    static const char * env_probe = getenv("GGML_MV_UD_W4_PROBE");
+    if (env_probe && width == 4 && v == 5 && !y32) {
+        strncat(name, env_probe[0] == 'l' ? "_ldonly" : env_probe[0] == 'd' ? "_dqonly" : env_probe[0] == 'w' ? "_wtonly" : "", sizeof(name) - strlen(name) - 1);
+    }
     auto res = ggml_metal_library_get_pipeline(lib, name);
     return res.pipeline ? res : ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
 }
@@ -1099,13 +1106,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_kq_soa_y(
     char name[64];
     // the remaining UD formats (iq4_nl/q3_K/q6_K/iq3_s) exist in one form: exact scale -> half, half product
     const bool ud_rem = type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ3_S;
-    const int  v = ud_rem ? 1 : variant < 1 ? 1 : variant > 2 ? 2 : variant;
+    // 3 = the stored-header form (perf/ud-w4-ceiling.md), widths 3..5, stored Q4_K_SOA / Q5_K_SOA rows only (ops.cpp asks for it)
+    const int  v = ud_rem ? 1 : ((variant == 3 || variant == 4) && width >= 3 && width <= 5) ? variant : variant < 1 ? 1 : variant > 2 ? 2 : variant;
     const bool has_y32 = ud_rem ? (width >= 2 && width <= 8) : (v == 2 && width >= 3 && width <= 5);
     // width > 5 on a remaining format = column groups of the 4-column body (kernel *_w4cg_v1)
     if (ud_rem && width > 5) {
         snprintf(name, sizeof(name), "kernel_mul_mv_%s_soa_w4cg_v1%s", ggml_type_name(type), y32 ? "_y32" : "");
     } else {
         snprintf(name, sizeof(name), "kernel_mul_mv_%s_soa_w%d_v%d%s", ggml_type_name(type), width, v, (y32 && has_y32) ? "_y32" : "");
+    }
+    // GGML_MV_UD_W4_PROBE=ld|dq|wt: the pick kernel with its compute / FMAs / activation loads deleted (WRONG RESULTS, perf only)
+    static const char * env_probe = getenv("GGML_MV_UD_W4_PROBE");
+    if (env_probe && !ud_rem && width == 4 && v == 2 && !y32) {
+        strncat(name, env_probe[0] == 'l' ? "_ldonly" : env_probe[0] == 'd' ? "_dqonly" : env_probe[0] == 'w' ? "_wtonly" : "", sizeof(name) - strlen(name) - 1);
     }
     auto res = ggml_metal_library_get_pipeline(lib, name);
     return res.pipeline ? res : ggml_metal_library_compile_pipeline(lib, name, name, nullptr);

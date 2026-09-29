@@ -8468,9 +8468,13 @@ UD_KQ_W1_NA_KERNEL(3, iq3_s, 2)
 UD_KQ_W1_NA_KERNEL(3, iq3_s, 4)
 #undef UD_KQ_W1_NA_KERNEL
 
-// SM: scale layout (0 exact d+int8, 1 pre-rounded half); PM: product (0 f32 FMA, 1 half product);
+// SM: scale layout (0 exact d+int8, 1 pre-rounded half, 2 the stored header plane with f32 products (width 1),
+// 3 the stored header plane decoded to the SAME half the repack wrote into the plane - byte-identical to SM 1,
+// 8 fewer bytes per superblock streamed, perf/ud-w4-ceiling.md); PM: product (0 f32 FMA, 1 half product);
 // LM: lookup (0 constant table, 1 simd_shuffle from a lane-held table).
-template <int SM, int PM, int LM, int NC, int KS, typename TY = half, typename TYL = TY>
+// PROBE (ceiling probes, GGML_MV_UD_W4_PROBE=ld|dq|wt, WRONG RESULTS BY DESIGN - perf only): 1 = every loaded word
+// folded, no dequant, no FMA; 2 = dequant kept, FMAs deleted; 3 = as 1 with the activation loads deleted too.
+template <int SM, int PM, int LM, int NC, int KS, typename TY = half, typename TYL = TY, int PROBE = 0>
 void kernel_mul_mv_iq4_xs_soa_impl(
         constant ggml_metal_kargs_mul_mv_ext & args,
         device const char * src0,
@@ -8519,14 +8523,15 @@ void kernel_mul_mv_iq4_xs_soa_impl(
     const half  tbl_h = kvalues_iq4nl_h[tiisg & 15];
     const float tbl_f = kvalues_iq4nl_f[tiisg & 15];
 
+    uint fold = 0; half hf = 0.h;   // PROBE sinks
     for (int p = pstart + (int)tiisg; p < pend; p += 32) {
         const int blk = p >> 2;
         const int sb  = p >> 5;
-        const half8 v0 = half8(xv[0*K8 + p]);
-        const half8 v1 = NC > 1 ? half8(xv[1*K8 + p]) : half8(0);
-        const half8 v2 = NC > 2 ? half8(xv[2*K8 + p]) : half8(0);
-        const half8 v3 = NC > 3 ? half8(xv[3*K8 + p]) : half8(0);
-        const half8 v4 = NC > 4 ? half8(xv[4*K8 + p]) : half8(0);
+        const half8 v0 = (PROBE == 3 ? half8(0) : half8(xv[0*K8 + p]));
+        const half8 v1 = NC > 1 ? (PROBE == 3 ? half8(0) : half8(xv[1*K8 + p])) : half8(0);
+        const half8 v2 = NC > 2 ? (PROBE == 3 ? half8(0) : half8(xv[2*K8 + p])) : half8(0);
+        const half8 v3 = NC > 3 ? (PROBE == 3 ? half8(0) : half8(xv[3*K8 + p])) : half8(0);
+        const half8 v4 = NC > 4 ? (PROBE == 3 ? half8(0) : half8(xv[4*K8 + p])) : half8(0);
         const uint q0 = qp0[p];
         const uint q1 = qp1[p];
         const uint q2 = qp2[p];
@@ -8539,7 +8544,22 @@ void kernel_mul_mv_iq4_xs_soa_impl(
             sf[2] = float(dp2[sb])*float(lp2[blk]);
             sf[3] = float(dp3[sb])*float(lp3[blk]);
             sh[0] = half(sf[0]); sh[1] = half(sf[1]); sh[2] = half(sf[2]); sh[3] = half(sf[3]);
-        } else if (SM == 2) {
+        } else if (SM == 4) {
+            // the 8-byte header as ONE aligned load per row (the stored row is 152*nsb bytes, the plane at 144*nsb):
+            // d | scales_h in .x, scales_l[4] in .y; same expression as kernel_repack_iq4_xs_soah wrote the half plane
+            const int j = blk & 7;
+            device const uchar * hp[4] = { hp0 + 8*sb, hp1 + 8*sb, hp2 + 8*sb, hp3 + 8*sb };
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const uint2 h = *((device const uint2 *) hp[r]);
+                const half d = as_type<half>((ushort)(h.x & 0xffffu));
+                const uint scales_h = h.x >> 16;
+                const uint sl = (h.y >> (8*(j/2))) & 0xffu;
+                const int ls = int((sl >> (4*(j%2))) & 0xfu) | int(((scales_h >> (2*j)) & 3u) << 4);
+                sf[r] = float(d)*float(ls - 32);
+                sh[r] = half(sf[r]);
+            }
+        } else if (SM >= 2) {
             const int j = blk & 7;
             device const uchar * hp[4] = { hp0 + 8*sb, hp1 + 8*sb, hp2 + 8*sb, hp3 + 8*sb };
 #pragma unroll
@@ -8554,6 +8574,10 @@ void kernel_mul_mv_iq4_xs_soa_impl(
             sh[0] = dp0[blk]; sh[1] = dp1[blk]; sh[2] = dp2[blk]; sh[3] = dp3[blk];
             sf[0] = float(sh[0]); sf[1] = float(sh[1]); sf[2] = float(sh[2]); sf[3] = float(sh[3]);
         }
+        if (PROBE) {
+            hf += v0[0] + v1[0] + v2[0] + v3[0] + v4[0] + sh[0] + sh[1] + sh[2] + sh[3];
+            if (PROBE != 2) { fold ^= q0 ^ q1 ^ q2 ^ q3; continue; }
+        }
         const uint qs[4] = { q0, q1, q2, q3 };
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
@@ -8564,6 +8588,7 @@ void kernel_mul_mv_iq4_xs_soa_impl(
                 if (PM == 1) {
                     const half kv = LM == 0 ? kvalues_iq4nl_h[idx] : simd_shuffle(tbl_h, idx);
                     const half wv = kv*sh[r];
+                    if (PROBE == 2) { hf += wv; continue; }
                     acc[r*NC + 0] += float(v0[ki]*wv);
                     if (NC > 1) { acc[r*NC + 1] += float(v1[ki]*wv); }
                     if (NC > 2) { acc[r*NC + 2] += float(v2[ki]*wv); }
@@ -8582,6 +8607,7 @@ void kernel_mul_mv_iq4_xs_soa_impl(
         }
     }
 
+    if (PROBE) { acc[0] += float(hf) + float(fold & 1u); }
     for (int i = 0; i < 4*NC; ++i) {
         acc[i] = simd_sum(acc[i]);
     }
@@ -8635,6 +8661,31 @@ IQ4XS_SOA_KERNEL(kernel_mul_mv_iq4_xs_soa_w3_v2, 0, 1, 0, 3, 2)
 IQ4XS_SOA_KERNEL(kernel_mul_mv_iq4_xs_soa_w3_v5, 1, 1, 0, 3, 2)
 IQ4XS_SOA_KERNEL(kernel_mul_mv_iq4_xs_soa_w5_v2, 0, 1, 0, 5, 1)
 IQ4XS_SOA_KERNEL(kernel_mul_mv_iq4_xs_soa_w5_v5, 1, 1, 0, 5, 1)
+// v7: v5's arithmetic with the scale decoded from the stored header plane (136 B/superblock streamed instead of 144)
+IQ4XS_SOA_KERNEL(kernel_mul_mv_iq4_xs_soa_w4_v7, 3, 1, 0, 4, 2)
+IQ4XS_SOA_KERNEL(kernel_mul_mv_iq4_xs_soa_w3_v7, 3, 1, 0, 3, 2)
+IQ4XS_SOA_KERNEL(kernel_mul_mv_iq4_xs_soa_w5_v7, 3, 1, 0, 5, 1)
+// v8: as v7 with the header taken in one 8-byte load per row (v7's scalar byte loads lose 6-8%: the load chain, not the ALU)
+IQ4XS_SOA_KERNEL(kernel_mul_mv_iq4_xs_soa_w4_v8, 4, 1, 0, 4, 2)
+IQ4XS_SOA_KERNEL(kernel_mul_mv_iq4_xs_soa_w3_v8, 4, 1, 0, 3, 2)
+IQ4XS_SOA_KERNEL(kernel_mul_mv_iq4_xs_soa_w5_v8, 4, 1, 0, 5, 1)
+// ceiling probes of the pick's width-4 kernel (v5): WRONG RESULTS BY DESIGN, GGML_MV_UD_W4_PROBE=ld|dq|wt routes them
+#define IQ4XS_SOA_PROBE_KERNEL(NAME, PROBE) \
+kernel void NAME( \
+        constant ggml_metal_kargs_mul_mv_ext & args, \
+        device const char * src0, \
+        device const half * src1, \
+        device float * dst, \
+        uint3 tgpig [[threadgroup_position_in_grid]], \
+        ushort tiisg [[thread_index_in_simdgroup]], \
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) { \
+    threadgroup float partial[2][16]; \
+    kernel_mul_mv_iq4_xs_soa_impl<1, 1, 0, 4, 2, half, half, PROBE>(args, src0, src1, dst, partial, tgpig, tiisg, sgitg); \
+}
+IQ4XS_SOA_PROBE_KERNEL(kernel_mul_mv_iq4_xs_soa_w4_v5_ldonly, 1)
+IQ4XS_SOA_PROBE_KERNEL(kernel_mul_mv_iq4_xs_soa_w4_v5_dqonly, 2)
+IQ4XS_SOA_PROBE_KERNEL(kernel_mul_mv_iq4_xs_soa_w4_v5_wtonly, 3)
+#undef IQ4XS_SOA_PROBE_KERNEL
 
 #define IQ4XS_SOA_KERNEL_Y32(NAME, SM, PM, LM, NC, KS) \
 kernel void NAME( \
@@ -8747,7 +8798,7 @@ KQ_SOA_REPACK_KERNEL(kernel_repack_q4_K_soah, 1, 0)
 KQ_SOA_REPACK_KERNEL(kernel_repack_q5_K_soa,  0, 1)
 KQ_SOA_REPACK_KERNEL(kernel_repack_q5_K_soah, 1, 1)
 
-template <int SM, int HB, int NC, int KS, typename TY = half, typename TYL = TY>
+template <int SM, int HB, int NC, int KS, typename TY = half, typename TYL = TY, int PROBE = 0>
 void kernel_mul_mv_kq_soa_impl(
         constant ggml_metal_kargs_mul_mv_ext & args,
         device const char * src0,
@@ -8800,14 +8851,15 @@ void kernel_mul_mv_kq_soa_impl(
     const int K8 = args.ne00/8;
     const int mn_off = 8*nsb;   // SM 0: mn plane after sc plane (bytes); SM 1: m plane after s plane (halves)
 
+    uint fold = 0; half hf = 0.h;   // PROBE sinks
     for (int p = pstart + (int)tiisg; p < pend; p += 32) {
         const int blk = p >> 2;
         const int sb  = p >> 5;
-        const half8 v0 = half8(xv[0*K8 + p]);
-        const half8 v1 = NC > 1 ? half8(xv[1*K8 + p]) : half8(0);
-        const half8 v2 = NC > 2 ? half8(xv[2*K8 + p]) : half8(0);
-        const half8 v3 = NC > 3 ? half8(xv[3*K8 + p]) : half8(0);
-        const half8 v4 = NC > 4 ? half8(xv[4*K8 + p]) : half8(0);
+        const half8 v0 = (PROBE == 3 ? half8(0) : half8(xv[0*K8 + p]));
+        const half8 v1 = NC > 1 ? (PROBE == 3 ? half8(0) : half8(xv[1*K8 + p])) : half8(0);
+        const half8 v2 = NC > 2 ? (PROBE == 3 ? half8(0) : half8(xv[2*K8 + p])) : half8(0);
+        const half8 v3 = NC > 3 ? (PROBE == 3 ? half8(0) : half8(xv[3*K8 + p])) : half8(0);
+        const half8 v4 = NC > 4 ? (PROBE == 3 ? half8(0) : half8(xv[4*K8 + p])) : half8(0);
         const uint qs[4] = { qp0[p], qp1[p], qp2[p], qp3[p] };
         uchar hb[4] = { 0, 0, 0, 0 };
         if (HB) {
@@ -8816,7 +8868,32 @@ void kernel_mul_mv_kq_soa_impl(
         half sh[4];
         float sf[4];
         float mf[4];
-        if (SM == 2) {
+        if (SM == 4) {
+            // the 16-byte block header as ONE aligned load per row (rows are 176/208*nsb bytes, the plane at 160/192*nsb):
+            // d | dmin in .x, scales[0..3] .y, [4..7] .z, [8..11] .w - get_scale_min_k4_just2 on registers; the half
+            // scale and min are the exact expressions kernel_repack_*_soah wrote into the planes (byte-identical to SM 1)
+            const int j = blk & 7;
+            device const uchar * xp[4] = { xp0 + 16*sb, xp1 + 16*sb, xp2 + 16*sb, xp3 + 16*sb };
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const uint4 h = *((device const uint4 *) xp[r]);
+                const half d    = as_type<half>((ushort)(h.x & 0xffffu));
+                const half dmin = as_type<half>((ushort)(h.x >> 16));
+                uint sc, mn;
+                if (j < 4) {
+                    sc = (h.y >> (8*j)) & 63u;
+                    mn = (h.z >> (8*j)) & 63u;
+                } else {
+                    const int jj = j - 4;
+                    const uint q8 = (h.w >> (8*jj)) & 0xffu;
+                    sc = (q8 & 0xFu) | (((h.y >> (8*jj)) & 0xc0u) >> 2);
+                    mn = (q8 >> 4)   | (((h.z >> (8*jj)) & 0xc0u) >> 2);
+                }
+                sf[r] = float(d)*float(sc);
+                mf[r] = float(half(float(dmin)*float(mn)));
+                sh[r] = half(sf[r]);
+            }
+        } else if (SM >= 2) {
             const int j = blk & 7;
             device const uchar * xp[4] = { xp0 + 16*sb, xp1 + 16*sb, xp2 + 16*sb, xp3 + 16*sb };
 #pragma unroll
@@ -8827,6 +8904,7 @@ void kernel_mul_mv_kq_soa_impl(
                 sf[r] = float(d)*float(sc[0]);
                 mf[r] = float(dmin)*float(sc[1]);
                 sh[r] = half(sf[r]);
+                if (SM == 3) { mf[r] = float(half(mf[r])); }   // the half plane's rounding (kernel_repack_*_soah)
             }
         } else if (SM == 0) {
             sh[0] = half(float(dp0[2*sb])*float(sp0[blk])); mf[0] = float(dp0[2*sb + 1])*float(sp0[mn_off + blk]);
@@ -8838,6 +8916,10 @@ void kernel_mul_mv_kq_soa_impl(
             sh[1] = dp1[blk]; mf[1] = float(dp1[mn_off + blk]);
             sh[2] = dp2[blk]; mf[2] = float(dp2[mn_off + blk]);
             sh[3] = dp3[blk]; mf[3] = float(dp3[mn_off + blk]);
+        }
+        if (PROBE) {
+            hf += v0[0] + v1[0] + v2[0] + v3[0] + v4[0] + sh[0] + sh[1] + sh[2] + sh[3] + half(mf[0] + mf[1] + mf[2] + mf[3]);
+            if (PROBE != 2) { fold ^= qs[0] ^ qs[1] ^ qs[2] ^ qs[3] ^ (uint)hb[0] ^ (uint)hb[1] ^ (uint)hb[2] ^ (uint)hb[3]; continue; }
         }
         float sv0 = 0.f, sv1 = 0.f, sv2 = 0.f, sv3 = 0.f, sv4 = 0.f;
 #pragma unroll
@@ -8860,12 +8942,14 @@ void kernel_mul_mv_kq_soa_impl(
                     continue;
                 }
                 const half wv = half(qi)*sh[r];
+                if (PROBE == 2) { hf += wv; continue; }
                 acc[r*NC + 0] += float(v0[ki]*wv);
                 if (NC > 1) { acc[r*NC + 1] += float(v1[ki]*wv); }
                 if (NC > 2) { acc[r*NC + 2] += float(v2[ki]*wv); }
                 if (NC > 3) { acc[r*NC + 3] += float(v3[ki]*wv); }
                 if (NC > 4) { acc[r*NC + 4] += float(v4[ki]*wv); }
             }
+            if (PROBE == 2) { continue; }
             acc[r*NC + 0] -= mf[r]*sv0;
             if (NC > 1) { acc[r*NC + 1] -= mf[r]*sv1; }
             if (NC > 2) { acc[r*NC + 2] -= mf[r]*sv2; }
@@ -8874,6 +8958,7 @@ void kernel_mul_mv_kq_soa_impl(
         }
     }
 
+    if (PROBE) { acc[0] += float(hf) + float(fold & 1u); }
     for (int i = 0; i < 4*NC; ++i) {
         acc[i] = simd_sum(acc[i]);
     }
@@ -8926,6 +9011,40 @@ KQ_SOA_KERNEL(kernel_mul_mv_q4_K_soa_w5_v1, 0, 0, 5, 1)
 KQ_SOA_KERNEL(kernel_mul_mv_q4_K_soa_w5_v2, 1, 0, 5, 1)
 KQ_SOA_KERNEL(kernel_mul_mv_q5_K_soa_w5_v1, 0, 1, 5, 1)
 KQ_SOA_KERNEL(kernel_mul_mv_q5_K_soa_w5_v2, 1, 1, 5, 1)
+// v3: v2's arithmetic with scale/min decoded from the stored header plane (144/176 B/superblock streamed instead of 160/192)
+KQ_SOA_KERNEL(kernel_mul_mv_q4_K_soa_w4_v3, 3, 0, 4, 2)
+KQ_SOA_KERNEL(kernel_mul_mv_q5_K_soa_w4_v3, 3, 1, 4, 2)
+KQ_SOA_KERNEL(kernel_mul_mv_q4_K_soa_w3_v3, 3, 0, 3, 2)
+KQ_SOA_KERNEL(kernel_mul_mv_q5_K_soa_w3_v3, 3, 1, 3, 2)
+KQ_SOA_KERNEL(kernel_mul_mv_q4_K_soa_w5_v3, 3, 0, 5, 1)
+KQ_SOA_KERNEL(kernel_mul_mv_q5_K_soa_w5_v3, 3, 1, 5, 1)
+// v4: as v3 with the header taken in one 16-byte load per row (v3's scalar byte loads lose 20-29%)
+KQ_SOA_KERNEL(kernel_mul_mv_q4_K_soa_w4_v4, 4, 0, 4, 2)
+KQ_SOA_KERNEL(kernel_mul_mv_q5_K_soa_w4_v4, 4, 1, 4, 2)
+KQ_SOA_KERNEL(kernel_mul_mv_q4_K_soa_w3_v4, 4, 0, 3, 2)
+KQ_SOA_KERNEL(kernel_mul_mv_q5_K_soa_w3_v4, 4, 1, 3, 2)
+KQ_SOA_KERNEL(kernel_mul_mv_q4_K_soa_w5_v4, 4, 0, 5, 1)
+KQ_SOA_KERNEL(kernel_mul_mv_q5_K_soa_w5_v4, 4, 1, 5, 1)
+// ceiling probes of the pick's width-4 kernels (v2): WRONG RESULTS BY DESIGN, GGML_MV_UD_W4_PROBE=ld|dq|wt routes them
+#define KQ_SOA_PROBE_KERNEL(NAME, HB, PROBE) \
+kernel void NAME( \
+        constant ggml_metal_kargs_mul_mv_ext & args, \
+        device const char * src0, \
+        device const half * src1, \
+        device float * dst, \
+        uint3 tgpig [[threadgroup_position_in_grid]], \
+        ushort tiisg [[thread_index_in_simdgroup]], \
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) { \
+    threadgroup float partial[2][16]; \
+    kernel_mul_mv_kq_soa_impl<1, HB, 4, 2, half, half, PROBE>(args, src0, src1, dst, partial, tgpig, tiisg, sgitg); \
+}
+KQ_SOA_PROBE_KERNEL(kernel_mul_mv_q4_K_soa_w4_v2_ldonly, 0, 1)
+KQ_SOA_PROBE_KERNEL(kernel_mul_mv_q4_K_soa_w4_v2_dqonly, 0, 2)
+KQ_SOA_PROBE_KERNEL(kernel_mul_mv_q4_K_soa_w4_v2_wtonly, 0, 3)
+KQ_SOA_PROBE_KERNEL(kernel_mul_mv_q5_K_soa_w4_v2_ldonly, 1, 1)
+KQ_SOA_PROBE_KERNEL(kernel_mul_mv_q5_K_soa_w4_v2_dqonly, 1, 2)
+KQ_SOA_PROBE_KERNEL(kernel_mul_mv_q5_K_soa_w4_v2_wtonly, 1, 3)
+#undef KQ_SOA_PROBE_KERNEL
 
 #define KQ_SOA_KERNEL_Y32(NAME, SM, HB, NC, KS) \
 kernel void NAME( \
