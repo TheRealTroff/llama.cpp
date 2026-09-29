@@ -18577,8 +18577,11 @@ constant short FC_mul_mm_q6k [[function_constant(FC_MUL_MM + 12)]];
 // 2 = constant half2[256] pair table by byte (-87), 3 = the same table staged in threadgroup memory (-72).
 // Tens digit = the B side: 0 staged through sb (two barriers per K-step), 1 = B read straight from src1 into the B
 // tile (no threadgroup memory in the loop, no barriers), 2 = sb double-buffered (one barrier per K-step).
-// Hundreds digit = issue granularity: 0 = dequantize each 8x8 tile right before its MMA, 1 = all 4 K-tiles of a
-// 32-k block (8 A tiles, 8 GPRs) before the block's MMAs, 2 = the whole 64-k K-step (16 tiles) before its MMAs.
+// Hundreds digit = geometry: 0 = 2 row tiles per simdgroup, two simdgroups per 32-row threadgroup (the staged
+// geometry), 1 = 4 row tiles, one simdgroup owns the 32 rows (REFUTED 2026-09-30: +10..+28%, occupancy), 2 = 2 row
+// tiles per simdgroup, FOUR simdgroups per 64-row threadgroup (the getter sets nr0 = 64, nsg = 4).
+// (The issue-granularity spellings that used to live here compiled to the per-tile stream - dropped 2026-09-30.)
+// Thousands digit = explicit next-block word prefetch (the staged kernel's pattern; +40 instructions per K-step).
 constant short FC_mul_mm_sk_direct [[function_constant(FC_MUL_MM + 13)]];
 constant bool  FC_mul_mm_q6k_set = is_function_constant_defined(FC_mul_mm_q6k);
 constant short FC_mul_mm_q6k_v   = FC_mul_mm_q6k_set ? FC_mul_mm_q6k : 0;
@@ -20029,17 +20032,19 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_direct_f32(
     constexpr int NR1 = 8;
     constexpr int NK  = 64;
 
-    const short FORM = FC_mul_mm_sk_direct % 10;            // 1 fma, 2 constant table, 3 threadgroup table
-    const short BMODE = (FC_mul_mm_sk_direct / 10) % 10;    // 0 staged, 1 direct, 2 double-buffered staged
-    const short GRAN = (FC_mul_mm_sk_direct / 100) % 10;    // 0 per tile, 1 per 32-k block, 2 per K-step
-    const bool  PF   = FC_mul_mm_sk_direct >= 1000;         // thousands digit: explicit next-block word prefetch (the staged kernel's pattern)
-    const bool  BDIR = BMODE == 1;
+    const short FORM  = FC_mul_mm_sk_direct % 10;            // 1 fma, 2 constant table, 3 threadgroup table
+    const short BMODE = (FC_mul_mm_sk_direct / 10) % 10;     // 0 staged, 1 direct, 2 double-buffered staged
+    const short GEO   = (FC_mul_mm_sk_direct / 100) % 10;    // 0: 2 tiles x 2 sg (32 rows), 1: 4 tiles x 1 sg (32), 2: 2 tiles x 4 sg (64)
+    const short RT    = GEO == 1 ? 4 : 2;                    // row tiles per simdgroup
+    const short NRT   = GEO == 2 ? 64 : 32;                  // rows per threadgroup
+    const bool  PF    = FC_mul_mm_sk_direct >= 1000;         // explicit next-block word prefetch
+    const bool  BDIR  = BMODE == 1;
 
     const int im = tgpig.z;
-    const int r0 = tgpig.y*NR0;
+    const int r0 = tgpig.y*NRT;
     const int r1 = tgpig.x*NR1;
 
-    const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
+    const short nr0 = (args.ne0 - r0 < NRT) ? (args.ne0 - r0) : NRT;
     const short nr1 = (args.ne1 - r1 < NR1) ? (args.ne1 - r1) : NR1;
 
     const int i12 = im % FC_mul_mm_ne12;
@@ -20050,27 +20055,34 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_direct_f32(
     const short lc = 2*(tiisg & 1) + 4*((tiisg >> 3) & 1);
     const short sh = 4*lc;
 
-    const short ra = 16*sgitg + lr;
-    const short rb = ra + 8;
-    const short ra_c = ra < nr0 ? ra : nr0 - 1;
-    const short rb_c = rb < nr0 ? rb : nr0 - 1;
-
+    // this lane's rows of the RT row tiles (RT = 2: rows 16*sgitg + lr, +8; RT = 4: lr, +8, +16, +24)
+    const short rbase = RT == 4 ? lr : 16*sgitg + lr;
+    device const char  * rowp[4];
+    device const half  * dp[4];
+    device const uint4 * pp[4];
     const int nblk = args.ne00/32;
-    device const char * rowa = src0 + args.nb01*(r0 + ra_c);
-    device const char * rowb = src0 + args.nb01*(r0 + rb_c);
-    device const half  * da  = (device const half  *) rowa;
-    device const half  * db  = (device const half  *) rowb;
-    device const uint4 * pa4 = (device const uint4 *)(rowa + 2*nblk);
-    device const uint4 * pb4 = (device const uint4 *)(rowb + 2*nblk);
+    FOR_UNROLL (short t = 0; t < 4; ++t) {
+        const short r = rbase + 8*t;
+        const short rc = r < nr0 ? r : nr0 - 1;
+        rowp[t] = src0 + args.nb01*(r0 + rc);
+        dp[t]   = (device const half  *) rowp[t];
+        pp[t]   = (device const uint4 *)(rowp[t] + 2*nblk);
+    }
 
     // B stage (staged forms): the bsp=2 form, 8 threads per column x two float4 loads (GGML_MM_SKINNY_BSPLIT=2);
-    // the bsp=0/1 forms are not carried here
-    const short bcol = (short)(tiitg/8) < nr1 ? (short)(tiitg/8) : nr1 - 1;
+    // with RT = 4 (32 threads) every thread carries two columns' 8-k slices
+    const short bcol = (short)((tiitg%64)/8) < nr1 ? (short)((tiitg%64)/8) : nr1 - 1;
     const short bsx  = tiitg%8;
     device const float * y = (device const float *)(src1
         + args.nb13*i13
         + args.nb12*i12
         + args.nb11*(r1 + bcol)
+        + args.nb10*(8*bsx));
+    const short bcol2 = (short)(tiitg/8 + 4) < nr1 ? (short)(tiitg/8 + 4) : nr1 - 1;
+    device const float * y2 = (device const float *)(src1
+        + args.nb13*i13
+        + args.nb12*i12
+        + args.nb11*(r1 + bcol2)
         + args.nb10*(8*bsx));
     // B direct: this lane's two columns, k = 8*ik + lr
     const short c0 = lc     < nr1 ? lc     : nr1 - 1;
@@ -20080,13 +20092,12 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_direct_f32(
 
     threadgroup half2 * tpairs = (threadgroup half2 *) shmem;   // the unused sa region (FORM 3)
     if (FORM == 3) {
-        for (short i = tiitg; i < 256; i += 64) tpairs[i] = q4_soa_pairs[i];
+        for (short i = tiitg; i < 256; i += (RT == 4 ? 32 : GEO == 2 ? 128 : 64)) tpairs[i] = q4_soa_pairs[i];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    simdgroup_float8x8 mc[2];
-    mc[0] = make_filled_simdgroup_matrix<float, 8>(0.f);
-    mc[1] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    simdgroup_float8x8 mc[4];
+    FOR_UNROLL (short t = 0; t < 4; ++t) { mc[t] = make_filled_simdgroup_matrix<float, 8>(0.f); }
 
 #define SKD_PAIR(word, d, m8d) \
     (FORM == 2 ? q4_soa_pairs[((word) >> sh) & 0xFFu]*(d) : \
@@ -20094,103 +20105,61 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_direct_f32(
                  fma(half2(ushort2((word) >> sh, (word) >> (sh + 4)) & (ushort2)0x0F), half2((d), (d)), (m8d)))
 
     int ib = 0;
-    uint4 nwa = 0, nwb = 0;
-    half  nda = 0, ndb = 0;
-    if (PF) { nwa = pa4[0]; nwb = pb4[0]; nda = da[0]; ndb = db[0]; }
+    uint4 nw[4]; half nd[4];
+    FOR_UNROLL (short t = 0; t < 4; ++t) { nw[t] = 0; nd[t] = 0; }
+    if (PF) { FOR_UNROLL (short t = 0; t < RT; ++t) { nw[t] = pp[t][0]; nd[t] = dp[t][0]; } }
     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
         threadgroup half * sbw = sb;
         if (BMODE == 2) { sbw = sb + 512*((loop_k/NK) & 1); }
         if (!BDIR) {
             if (BMODE == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-            device const float4 * y4 = (device const float4 *) y;
-            const float4 v0 = y4[0];
-            const float4 v1 = y4[1];
-            threadgroup half * sbp = sbw + (8*bsx)*NR1 + tiitg/8;
-            sbp[0*NR1] = (half) v0.x; sbp[1*NR1] = (half) v0.y; sbp[2*NR1] = (half) v0.z; sbp[3*NR1] = (half) v0.w;
-            sbp[4*NR1] = (half) v1.x; sbp[5*NR1] = (half) v1.y; sbp[6*NR1] = (half) v1.z; sbp[7*NR1] = (half) v1.w;
+            if (tiitg < 64) {
+                device const float4 * y4 = (device const float4 *) y;
+                const float4 v0 = y4[0];
+                const float4 v1 = y4[1];
+                threadgroup half * sbp = sbw + (8*bsx)*NR1 + (tiitg%64)/8;
+                sbp[0*NR1] = (half) v0.x; sbp[1*NR1] = (half) v0.y; sbp[2*NR1] = (half) v0.z; sbp[3*NR1] = (half) v0.w;
+                sbp[4*NR1] = (half) v1.x; sbp[5*NR1] = (half) v1.y; sbp[6*NR1] = (half) v1.z; sbp[7*NR1] = (half) v1.w;
+            }
+            if (RT == 4) {
+                device const float4 * y4 = (device const float4 *) y2;
+                const float4 v0 = y4[0];
+                const float4 v1 = y4[1];
+                threadgroup half * sbp = sbw + (8*bsx)*NR1 + tiitg/8 + 4;
+                sbp[0*NR1] = (half) v0.x; sbp[1*NR1] = (half) v0.y; sbp[2*NR1] = (half) v0.z; sbp[3*NR1] = (half) v0.w;
+                sbp[4*NR1] = (half) v1.x; sbp[5*NR1] = (half) v1.y; sbp[6*NR1] = (half) v1.z; sbp[7*NR1] = (half) v1.w;
+                y2 += NK;
+            }
             y += NK;
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        if (GRAN == 2) {
-            // the whole K-step's A (16 tiles) and B (8 tiles) built first, then the 16 MMAs
-            simdgroup_half8x8 ma0[NK/8], ma1[NK/8], mbv[NK/8];
-            FOR_UNROLL (short kb = 0; kb < NK/32; ++kb) {
-                const uint4 ca = pa4[ib + kb];
-                const uint4 cb = pb4[ib + kb];
-                const half  ea = da[ib + kb];
-                const half  eb = db[ib + kb];
-                const half2 ma8 = half2(-8.h*ea, -8.h*ea);
-                const half2 mb8 = half2(-8.h*eb, -8.h*eb);
-                FOR_UNROLL (short kt = 0; kt < 4; ++kt) {
-                    ((thread half2 &) ma0[4*kb + kt].thread_elements()) = SKD_PAIR(ca[kt], ea, ma8);
-                    ((thread half2 &) ma1[4*kb + kt].thread_elements()) = SKD_PAIR(cb[kt], eb, mb8);
-                }
+        FOR_UNROLL (short kb = 0; kb < NK/32; ++kb) {
+            uint4 cw[4]; half cd[4]; half2 m8[4];
+            FOR_UNROLL (short t = 0; t < RT; ++t) {
+                cw[t] = PF ? nw[t] : pp[t][ib];
+                cd[t] = PF ? nd[t] : dp[t][ib];
+                m8[t] = half2(-8.h*cd[t], -8.h*cd[t]);
             }
-            ib += NK/32;
-            FOR_UNROLL (short ik = 0; ik < NK/8; ++ik) {
+            ib += 1;
+            if (PF && loop_k + 32*kb + 32 < args.ne00) {
+                FOR_UNROLL (short t = 0; t < RT; ++t) { nw[t] = pp[t][ib]; nd[t] = dp[t][ib]; }
+            }
+
+            FOR_UNROLL (short kt = 0; kt < 4; ++kt) {
+                const short ik = 4*kb + kt;
+                simdgroup_half8x8 mb;
                 if (BDIR) {
-                    thread half2 & e = (thread half2 &) mbv[ik].thread_elements();
+                    thread half2 & e = (thread half2 &) mb.thread_elements();
                     e[0] = (half) y0[loop_k + 8*ik];
                     e[1] = (half) y1[loop_k + 8*ik];
                 } else {
-                    simdgroup_load(mbv[ik], sbw + 8*ik*NR1, NR1, 0, false);
+                    simdgroup_load(mb, sbw + 8*ik*NR1, NR1, 0, false);
                 }
-            }
-            FOR_UNROLL (short ik = 0; ik < NK/8; ++ik) {
-                simdgroup_multiply_accumulate(mc[0], ma0[ik], mbv[ik], mc[0]);
-                simdgroup_multiply_accumulate(mc[1], ma1[ik], mbv[ik], mc[1]);
-            }
-        } else {
-            FOR_UNROLL (short kb = 0; kb < NK/32; ++kb) {
-                const uint4 ca = PF ? nwa : pa4[ib];
-                const uint4 cb = PF ? nwb : pb4[ib];
-                const half  ea = PF ? nda : da[ib];
-                const half  eb = PF ? ndb : db[ib];
-                const half2 ma8 = half2(-8.h*ea, -8.h*ea);
-                const half2 mb8 = half2(-8.h*eb, -8.h*eb);
-                ib += 1;
-                if (PF && loop_k + 32*kb + 32 < args.ne00) {
-                    nwa = pa4[ib]; nwb = pb4[ib]; nda = da[ib]; ndb = db[ib];
-                }
-
-                if (GRAN == 1) {
-                    // the block's 8 A tiles and 4 B tiles first, then its 8 MMAs
-                    simdgroup_half8x8 ma0[4], ma1[4], mbv[4];
-                    FOR_UNROLL (short kt = 0; kt < 4; ++kt) {
-                        ((thread half2 &) ma0[kt].thread_elements()) = SKD_PAIR(ca[kt], ea, ma8);
-                        ((thread half2 &) ma1[kt].thread_elements()) = SKD_PAIR(cb[kt], eb, mb8);
-                    }
-                    FOR_UNROLL (short kt = 0; kt < 4; ++kt) {
-                        const short ik = 4*kb + kt;
-                        if (BDIR) {
-                            thread half2 & e = (thread half2 &) mbv[kt].thread_elements();
-                            e[0] = (half) y0[loop_k + 8*ik];
-                            e[1] = (half) y1[loop_k + 8*ik];
-                        } else {
-                            simdgroup_load(mbv[kt], sbw + 8*ik*NR1, NR1, 0, false);
-                        }
-                    }
-                    FOR_UNROLL (short kt = 0; kt < 4; ++kt) {
-                        simdgroup_multiply_accumulate(mc[0], ma0[kt], mbv[kt], mc[0]);
-                        simdgroup_multiply_accumulate(mc[1], ma1[kt], mbv[kt], mc[1]);
-                    }
-                } else {
-                    FOR_UNROLL (short kt = 0; kt < 4; ++kt) {
-                        const short ik = 4*kb + kt;
-                        simdgroup_half8x8 ma0, ma1, mb;
-                        ((thread half2 &) ma0.thread_elements()) = SKD_PAIR(ca[kt], ea, ma8);
-                        ((thread half2 &) ma1.thread_elements()) = SKD_PAIR(cb[kt], eb, mb8);
-                        if (BDIR) {
-                            thread half2 & e = (thread half2 &) mb.thread_elements();
-                            e[0] = (half) y0[loop_k + 8*ik];
-                            e[1] = (half) y1[loop_k + 8*ik];
-                        } else {
-                            simdgroup_load(mb, sbw + 8*ik*NR1, NR1, 0, false);
-                        }
-                        simdgroup_multiply_accumulate(mc[0], ma0, mb, mc[0]);
-                        simdgroup_multiply_accumulate(mc[1], ma1, mb, mc[1]);
-                    }
+                FOR_UNROLL (short t = 0; t < RT; ++t) {
+                    simdgroup_half8x8 ma;
+                    ((thread half2 &) ma.thread_elements()) = SKD_PAIR(cw[t][kt], cd[t], m8[t]);
+                    simdgroup_multiply_accumulate(mc[t], ma, mb, mc[t]);
                 }
             }
         }
@@ -20201,8 +20170,12 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_direct_f32(
 
     threadgroup float * temp_all = (threadgroup float *) shmem;
 
-    simdgroup_store(mc[0], temp_all + (16*sgitg + 0)*NR1, NR1, 0, false);
-    simdgroup_store(mc[1], temp_all + (16*sgitg + 8)*NR1, NR1, 0, false);
+    if (RT == 4) {
+        FOR_UNROLL (short t = 0; t < 4; ++t) { simdgroup_store(mc[t], temp_all + (8*t)*NR1, NR1, 0, false); }
+    } else {
+        simdgroup_store(mc[0], temp_all + (16*sgitg + 0)*NR1, NR1, 0, false);
+        simdgroup_store(mc[1], temp_all + (16*sgitg + 8)*NR1, NR1, 0, false);
+    }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

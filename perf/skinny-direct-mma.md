@@ -1,11 +1,13 @@
 # Skinny tile without the A stage: dequantize straight into the simdgroup_matrix registers
 
-Status: **IN PROGRESS 2026-09-30** on `exp/skinny-direct-mma` (worktree `~/play/llama.cpp-skinnydm`, own build).
-Prescreen DONE (section "Prescreen results" below): every direct form 0 spill, the fma form -46 instructions per
-K-step in-tree (390 -> 344), the pair-table forms -68..-83. Built behind `GGML_MM_SKINNY_DIRECT=N` on the q4 line
-(`kernel_mul_mm_skinny_q4_0_soa_direct_f32`, function constant `FC_MUL_MM + 13`), `test-backend-ops` correct at
-widths 6/7/8. Per-call timing and e2e: see the sections at the end as they land. Stub text (the brief this session
-executed) follows unchanged; corrections to it are marked **[corrected]**.
+Status: **PRICED 2026-09-30, owner decides** (branch `exp/skinny-direct-mma`, worktree removed; resume with
+`git worktree add ~/play/llama.cpp-skinnydm exp/skinny-direct-mma` + `cmake -B build` with the prod options).
+The idea works and is byte-identical; it is worth **-5.5 / -3.4 / -1.5% per call** on the three width-8 verify shapes
+(ffn_down / up-gate / attn) and **~-0.5% on the q4 width-8 round** e2e (sha canonical `86213d038a29` in 4/4 runs).
+Built: `kernel_mul_mm_skinny_q4_0_soa_direct_f32` behind `GGML_MM_SKINNY_DIRECT=11` (q4 line, `FC_MUL_MM + 13`),
+manifest entry PROPOSED (BI, q4). Sections below, in order: prescreen, per-call rounds 1-4, the profile, e2e, what is
+open (the UD port, sized but not built). Stub text (the brief this session executed) follows unchanged; corrections to
+it are marked **[corrected]**.
 
 ## The question
 
@@ -162,3 +164,97 @@ Two source-order probes settled by the offline stream: dequantizing the whole 32
 K-step (16) before the MMAs compiles to the SAME instruction stream as the per-tile form (byte-identical / a register
 renaming) - the scheduler already places the dequant where it wants; no "live tiles" lever exists here. Explicit
 next-block prefetch of the pack words (`DIRECT=1xxx`) costs +40 instructions per K-step (the conditional loads).
+
+## Per-call timing, round 2 (2026-09-30, `skinny-direct-sep30-percall-r2`; digits as the kernel decoded them at that build:
+ones pair form, tens B side, hundreds ISSUE GRANULARITY (since repurposed, see round 3), thousands explicit prefetch)
+
+| width 8, shape | staged | 11 fma+B direct | 21 fma, sb double-buffered | 211 (K-step granularity, B direct) | 1001 prefetch | 1011 | 1021 |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| 5120 x 17408 | 360.5 | **-5.9%** | +5.3% | -4.2% | +11.8% | +20.2% | +6.7% |
+| 17408 x 5120 | 313.0 | **-4.1%** | +1.7% | -3.0% | +5.1% | +10.9% | +6.5% |
+| 6144 x 5120 | 121.9 | -1.8% | +6.3% | -0.2% | +9.0% | +10.2% | +9.5% |
+
+- 11 reproduces round 1 (-5.7/-5.9 on ffn_down across the two rounds); 211 is the same stream as 11 (a register renaming)
+  and times the same within noise - the granularity digit is a no-op, dropped.
+- **Explicit prefetch is refuted in this form** (+5..+20% at every shape, worst with B direct): the 40 extra instructions
+  plus the doubled live word set cost more than the latency they hide; the compiler's own scheduling of the plain loads
+  is better. Do not re-add it.
+- The double-buffered `sb` (one barrier per K-step) lost 2-6% AND failed the compact test shapes: its second buffer sat
+  past the getter's 5120-byte threadgroup allocation (fixed in the getter afterwards; the 18-case fixture passed by
+  luck - the compact `m=256, k=512` cases caught it). Re-timed in round 3 with the right allocation.
+
+## Per-call timing, round 3 (2026-09-30, `skinny-direct-sep30-percall-r3`; hundreds digit now = 4 row tiles per simdgroup,
+one simdgroup per 32-row threadgroup, `nsg` from the pipeline; `sb` double-buffer with the right 6144-byte allocation)
+
+| width 8, shape | staged | **11 fma + B direct** | 21 sb double-buffered | 101 fma, 4 row tiles, B staged | 111 fma, 4 row tiles, B direct |
+|---|--:|--:|--:|--:|--:|
+| 5120 x 17408 | 361.2 | **-6.0%** | +4.6% | +20.4% | +28.4% |
+| 17408 x 5120 | 311.6 | **-4.0%** | +5.8% | +6.3% | +10.0% |
+| 6144 x 5120 | 122.0 | -1.3% | +5.0% | +15.5% | +17.8% |
+
+- 11 reproduces for the third time (rounds 1/2/3 on ffn_down: -5.7 / -5.9 / -6.0).
+- **4 row tiles per simdgroup refuted**: 482 instructions for 32 MMAs (15.1 per MMA vs 20.6) and 0 spill, yet +10..+28%.
+  One simdgroup per threadgroup halves the in-flight simdgroups per core at the same threadgroup count; the stream that
+  had 2 partners to hide its dequant->MMA dependencies now has one. The FA rule (`fa-long-context.md`, "add simdgroups
+  before registers") holds for the tile: instruction economy per MMA does not pay when it costs occupancy. Do not retry
+  this as 4 row tiles x 2 simdgroups (64 rows per threadgroup) without first checking the threadgroup count per core at
+  ne01 = 5120 (80 threadgroups over 20 cores).
+- Double-buffered `sb` (one barrier per K-step, B staged) +5% everywhere: with A direct the B stage's barrier is not the
+  cost, the barrier-locked issue pattern is - see the profile section.
+
+## Per-instruction profile (2026-09-30, `perf/run-skinny-direct-profile.sh`, `kvquant-experiments/profiles/skinny-direct-sep30-prof`;
+ffn_down 5120 x 17408 at width 8, gpudebug replay, `shaderprof-table.py`; the `cost` column is the profiler's per-opcode
+apportioning model, `cost2` (stall) the measured one - `metal-gpu-profile`)
+
+| arm | static | hot-loop rows | issue / stall | hot size histogram (4/6/8/10/12/14 B) | 14 B (loads) stall | 12 B stall | top stall sites |
+|---|--:|--:|--:|---|--:|--:|---|
+| staged | 390 | 228 | 82.6 / 17.4 | 41 / 44 / 32 / 28 / 43 / 40 | 5.1 | 4.9 | a load 2.7, a 10 B op 2.1, an MMA 1.1 |
+| direct 11 (fma, B direct) | 329 | 159 | 86.0 / 14.0 | 3 / 51 / 32 / 3 / 48 / 22 | 0.4 | 8.5 | the MMAs, 0.6-1.4 each, 70 B apart |
+| direct 111 (4 row tiles, 1 sg) | 482 | 281 | 71.2 / 28.8 | 1 / 65 / 88 / 3 / 96 / 28 | 2.5 | 17.5 | the MMAs, 1.0-1.8 each |
+
+What it says:
+- The direct form removed 30% of the hot loop (228 -> 159 rows per K-step, loads 40 -> 22, the 4 B/10 B address and
+  store families 69 -> 6) and the kernel is STILL issue-bound (86/14); time moved 6%. The issue share is not a count of
+  instructions - the 16 MMAs per K-step per simdgroup carry a fixed multi-cycle issue cost that the dequant stream used
+  to overlap only partly and now overlaps a little better. The kernel sits at ~1.7x BOTH floors (byte floor 199 us at
+  252 GB/s, MMA roof ~205 us at the measured 3.48 T MAC/s): the in-order stream pays the dequant issue and the MMA issue
+  in series, and the direct form shortened the first term by a third.
+- The residual stall moved from the loads (5.1 -> 0.4: the staged kernel's one hot load at 2.7 is gone) onto the MMAs
+  themselves (4.9 -> 8.5): each MMA waits on the operand it was just handed. Two simdgroups per threadgroup do not hide
+  that chain; one (form 111) doubles it (stall 28.8, +28% time). The lever left is more resident simdgroups, which is
+  what round 4 (four simdgroups per 64-row threadgroup, `DIRECT=211`) tests - the compiler will not reorder the
+  dequant->MMA chain from source (the granularity spellings compiled to the same stream).
+
+## Per-call timing, round 4 (2026-09-30, `skinny-direct-sep30-percall-r4`: the geometry arm)
+
+| width 8, shape | staged | **11** (2 sg x 16 rows) | 211 (4 sg x 16 rows, 64-row threadgroup) |
+|---|--:|--:|--:|
+| 5120 x 17408 | 363.3 | **-5.5%** | -5.1% |
+| 17408 x 5120 | 315.4 | **-3.4%** | -2.6% |
+| 6144 x 5120 | 124.9 | -1.5% | -0.2% |
+
+Four simdgroups per threadgroup (same per-simdgroup stream, 0 spill, 331 instructions) times within a point of two:
+resident-simdgroup count is not the residual either. **The direct form's per-call value is settled: -5.5 / -3.4 / -1.5%
+on the three width-8 shapes (fourth reproduction on ffn_down: -5.7 / -5.9 / -6.0 / -5.5), byte-identical by
+construction, `GGML_MM_SKINNY_DIRECT=11`.** What is left in the kernel is the MMA issue stream itself plus the operand
+chain each MMA waits on; no source-level reordering, geometry or prefetch changed it. The next lever of that shape is not
+in this kernel: a fatter B tile per weight stream (n16 already exists for 9-16 columns) or fewer MMAs per byte.
+
+## e2e (2026-09-30, `perf/run-w8-decomp.sh` STEPS=anchor, q4 line, fixed depth 7 = every verify at width 8, the pick env,
+chat benchprompt, 300 tokens, control / direct / control / direct; `kvquant-experiments/results/skinnydirect-e2e-*`)
+
+| arm | t/s | acc | round (dec_syn_tg + draft_call) | sha |
+|---|--:|--:|--:|---|
+| control r1 (first load) | 30.57 | 41.7% | 122.5 (107.5 + 15.1) | 86213d038a29 |
+| `DIRECT=11` r1 | 31.54 | 41.7% | 121.3 (106.7 + 14.6) | 86213d038a29 |
+| control r2 | 31.37 | 41.7% | 122.0 (107.3 + 14.7) | 86213d038a29 |
+| `DIRECT=11` r2 | 31.52 | 41.7% | 121.5 (106.9 + 14.6) | 86213d038a29 |
+
+**Byte-identical in the real graph** (the canonical q4 depth-7 chat-lineage sha in all four runs) and **~-0.5% GPU wait
+per round** (107.4 -> 106.8 ms), t/s +0.5% on the warm pair. Why -4% per call is -0.5% per round: the Sep 18 buckets
+put the q4_0_soa matmuls at 93 of 142 SERIALIZED ms per round while the wall round is 107 ms - the graph already hides
+~35 ms under concurrent encoders, so a shorter matmul mostly shortens the hidden part. Class BI: the flag is free to
+take; the record is the per-call table, not the round. Route proof in the server: the `-lv 3` e2e logs carry no
+pipeline-compile lines (DEBUG level); a 16-token `-lv 5` run of the direct arm (`skinnydirect-routeproof-*.server.log`)
+is the record: `compiling pipeline: base = 'kernel_mul_mm_skinny_q4_0_soa_direct_f32' ... bsp=2_dir=11` loaded, and no
+`kernel_mul_mm_skinny_q4_0_soa_f32` line anywhere in the run (every width-6..8 q4_0 SoA matmul took the direct tile).

@@ -856,10 +856,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny_so
         ggml_metal_cv_free(cv);
     }
 
-    res.nr0  = 32;
+    // the direct kernel's geometry digit (hundreds): 1 = one simdgroup per 32-row threadgroup, 2 = four simdgroups per
+    // 64-row threadgroup; the dispatch takes nr0/nsg from here
+    const int geo = direct ? (env_direct / 100) % 10 : 0;
+    res.nr0  = geo == 2 ? 64 : 32;
     res.nr1  = 8;
-    res.nsg  = 2;
-    res.smem = 4096 + 1024;
+    res.nsg  = geo == 1 ? 1 : geo == 2 ? 4 : 2;
+    // the direct kernel's double-buffered B stage (tens digit 2) holds two 64x8 half tiles after the 4096-byte sa/epilogue region
+    res.smem = 4096 + ((direct && (env_direct / 10) % 10 == 2) ? 2048 : 1024);
 
     return res;
 }
