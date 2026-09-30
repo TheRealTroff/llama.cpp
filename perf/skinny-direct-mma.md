@@ -3,7 +3,9 @@
 Status: **PRICED 2026-09-30, owner decides** (branch `exp/skinny-direct-mma`, worktree removed; resume with
 `git worktree add ~/play/llama.cpp-skinnydm exp/skinny-direct-mma` + `cmake -B build` with the prod options).
 The idea works and is byte-identical; it is worth **-5.5 / -3.4 / -1.5% per call** on the three width-8 verify shapes
-(ffn_down / up-gate / attn) and **~-0.5% on the q4 width-8 round** e2e (sha canonical `86213d038a29` in 4/4 runs).
+(ffn_down / up-gate / attn) and **~-0.5% on the q4 width-8 round** e2e (sha canonical `86213d038a29` in 4/4 runs). **In-graph profile (later the same day, last section): the per-call gain survives only on the
+K=17408 shape (-4%) and is flat to +3% on every K=5120 shape; the round's -0.5..-0.7 ms is exactly the serialized in-graph
+delta, nothing is hidden under concurrency - the per-call table is the warm-cache upper bound, not the lever's value.**
 Built: `kernel_mul_mm_skinny_q4_0_soa_direct_f32` behind `GGML_MM_SKINNY_DIRECT=11` (q4 line, `FC_MUL_MM + 13`),
 manifest entry PROPOSED (BI, q4). Sections below, in order: prescreen, per-call rounds 1-4, the profile, e2e, what is
 open (the UD port, sized but not built). Stub text (the brief this session executed) follows unchanged; corrections to
@@ -251,10 +253,65 @@ chat benchprompt, 300 tokens, control / direct / control / direct; `kvquant-expe
 | `DIRECT=11` r2 | 31.52 | 41.7% | 121.5 (106.9 + 14.6) | 86213d038a29 |
 
 **Byte-identical in the real graph** (the canonical q4 depth-7 chat-lineage sha in all four runs) and **~-0.5% GPU wait
-per round** (107.4 -> 106.8 ms), t/s +0.5% on the warm pair. Why -4% per call is -0.5% per round: the Sep 18 buckets
+per round** (107.4 -> 106.8 ms), t/s +0.5% on the warm pair. ~~Why -4% per call is -0.5% per round: the Sep 18 buckets
 put the q4_0_soa matmuls at 93 of 142 SERIALIZED ms per round while the wall round is 107 ms - the graph already hides
-~35 ms under concurrent encoders, so a shorter matmul mostly shortens the hidden part. Class BI: the flag is free to
+~35 ms under concurrent encoders, so a shorter matmul mostly shortens the hidden part.~~ **WRONG, measured the same
+afternoon (last section): nothing is hidden - the serialized in-graph saving is -0.5 ms per round and the wall moved -0.7;
+the isolated per-call gain simply does not reproduce in the graph on the K=5120 shapes.** (The 142-vs-107 comparison
+was also apples to oranges: the 142 includes the drafter's ~15 ms, which runs inside `draft_call`, not `dec_syn_tg`.)
+Class BI: the flag is free to
 take; the record is the per-call table, not the round. Route proof in the server: the `-lv 3` e2e logs carry no
 pipeline-compile lines (DEBUG level); a 16-token `-lv 5` run of the direct arm (`skinnydirect-routeproof-*.server.log`)
 is the record: `compiling pipeline: base = 'kernel_mul_mm_skinny_q4_0_soa_direct_f32' ... bsp=2_dir=11` loaded, and no
 `kernel_mul_mm_skinny_q4_0_soa_f32` line anywhere in the run (every width-6..8 q4_0 SoA matmul took the direct tile).
+
+## In-graph profiled per call (2026-09-30 afternoon, owner: "That's nice experiment. Let's do it."; `perf/run-skinny-direct-ingraph.sh`, `kvquant-experiments/results/sdmprof-{ctl,dir11}-r{1,2}-q4-d7-*`, prod-side tool `perf/metalprof-ab.py`)
+
+The question the e2e section left: is the isolated -5.5 / -3.4 / -1.5% per call PRESENT in the graph and absorbed by
+concurrent dispatch, or ABSENT in the graph? Under `GGML_METAL_PROFILE=1` every op is its own encoder, so nothing overlaps
+and the per-shape us/call is the kernel's in-graph time; if the serialized delta equals the wall delta, nothing was hidden.
+Control / direct / control / direct, q4 line, fixed depth 7, the pick env, chat benchprompt, 300 tokens, build `23ec2a88f`;
+each arm = unprofiled anchor + profiled run. Every arm sha `86213d038a29`.
+
+| arm | wall GPU wait / round (anchor) | serialized decode GPU / round | of which m1 q4_0_soa |
+|---|--:|--:|--:|
+| control r1 | 105.2 ms | 134.4 | 89.67 |
+| direct r1 | 104.5 (-0.7) | 134.2 (-0.2) | 89.47 (-0.21) |
+| control r2 | 105.4 | 135.0 | 90.17 |
+| direct r2 | 104.7 (-0.7) | 134.1 (-1.0) | 89.39 (-0.78) |
+
+Per width-8 shape, in-graph us/call (the direct tile is only routed at widths 6-8; the w=2/w=4 rows of the same arms
+are the noise floor: ctl-vs-ctl within 0.5% per shape, one at +1.7%; dir-vs-dir within 0.2%):
+
+| weight s0 [K, N] | role | calls/round | ctl us | dir us | in-graph delta r1 / r2 | isolated (rounds 1-4) | ms/round |
+|---|---|--:|--:|--:|--:|--:|--:|
+| [17408, 5120] | ffn_down | 64 | 345-347 | 332 | **-3.7 / -4.2%** | -5.5% | -0.8..-0.9 |
+| [5120, 17408] | ffn_gate, ffn_up | 128 | 295-296 | 297 | +0.8 / +0.3% | -3.4% | +0.1..+0.3 |
+| [6144, 5120] | attn out | 64 | 133-135 | 131 | -1.0 / -2.9% | (not timed) | -0.1..-0.25 |
+| [5120, 6144] | attn q/kv | 48 | 118-119 | 122 | +3.4 / +2.7% | -1.5% | +0.15..+0.2 |
+| [5120, 10240] | (K=5120) | 48 | 181-182 | 184 | +1.4 / +1.1% | | +0.1 |
+| [5120, 12288] | (K=5120) | 16 | 213-214 | 218 | +2.1 / +1.9% | | +0.07 |
+| [5120, 248320] | lm_head | 1 | 3686-3692 | 3729 | +1.2 / +1.0% | | +0.04 |
+
+**Reading.**
+
+1. **Nothing is hidden.** The serialized in-graph saving is -0.2 / -1.0 ms per round and the wall moved -0.7 / -0.7 ms:
+   what the kernel saves inside the graph reaches the wall in full. The e2e section's "35 ms hidden under concurrent
+   encoders" explanation is struck; concurrency is not why -4% per call became -0.5% per round.
+2. **The isolated per-call number does not reproduce in the graph except on the K=17408 shape.** ffn_down keeps most of
+   its isolated gain (-5.5% -> -4%); every K=5120 shape - gate/up at 128 calls and 38 ms per round, the largest bucket -
+   is flat to +3% SLOWER in the graph against an isolated -3.4 / -1.5%. The tile's whole in-graph value is the down
+   projection's ~-0.85 ms, minus ~0.4 ms given back on the K=5120 rows.
+3. **So the per-call table above is a warm-cache, one-op-in-a-loop upper bound, not the lever's value.** `test-backend-ops
+   perf` repeats one matmul on the same buffers; in the round each weight is streamed once, cold, between other ops.
+   Why the K=5120 shapes lose their gain in that setting and the K=17408 shape does not is OPEN (both stream the same
+   ~50 MB; the direct form's profile residual is each MMA waiting on its own operand chain, the staged form's prefetch
+   is gone - a plausible cold-weight sensitivity, not shown). A cold-weight per-call harness (rotate through more weight
+   copies than the SLC holds) would separate cache state from shape; not built.
+4. **For the UD port decision:** the sizing in the "Open" section assumed the isolated ratio carries into the round. It
+   does not on this line; price any UD form by the in-graph profiled pair (`perf/metalprof-ab.py`), and expect the
+   ffn_down shape to be where a register-direct A tile pays.
+
+Method captured: `perf/run-skinny-direct-ingraph.sh` (the ABAB driver over `run-w8-decomp.sh`'s anchor + metalprof steps) and
+`perf/metalprof-ab.py` on prod (two profiled logs -> per-bucket and per-shape deltas; run ctl-vs-ctl first for the floor).
+
