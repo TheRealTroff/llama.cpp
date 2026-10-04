@@ -121,9 +121,9 @@ B=<tree> LINE=q4 TAG=prefix-<date>-q4 perf/run-prefix-gate.sh      # PHASES="mak
 
 - The controller arm (the gate pins depth 3). A second pass of the crash fix to the owner's bar (x8).
 - Slot choice: a new project of a client goes to the slot holding that client's other conversation (similarity pick) even when an empty slot is idle; the displaced conversation goes to the RAM cache.
-- The first project of a client is saved whole (no head is known yet) and stays whole; it is not re-layered when a head appears.
+- The first project of a client is saved whole (no head is known yet) and stays whole until its prompt changes; with the refresh rule the next change (opencode: the next day) replaces it with a layer on the head.
 - `LLAMA_PREFIX_CUT=user` and `LLAMA_PREFIX_NO_DFT=1` are built, not gated.
-- Refresh: a changed prompt just stops matching; stale files are not removed. opencode's date makes a project save one day long, its head is not affected.
+- ~~Refresh: a changed prompt just stops matching; stale files are not removed.~~ BUILT 2026-10-05 on `exp/prefix-refresh` (section below): a superseded save is deleted when its replacement is written. opencode's date still costs one tail prefill per workspace per day.
 - Checkpoints are 150 MiB each and a save carries 2-4; a head needs none when the prompt contains all of it.
 - A save without `.spec` leaves the previous conversation's drafter ring in place (acceptance only).
 - ~~The container's real prompts.~~ DONE 2026-10-04, see the section below.
@@ -185,3 +185,31 @@ Harness-driven save cycle, same recipe as pi (warm `chat` x2 -> restart -> cold 
 - q4: fresh 80.7 / 105.0 s -> the same three files; cold 6.7 / 7.1 s; sha1 cold == warm (604059255365, 960e8ccccfc5).
 Each line's dir now holds six saves (pi + opencode, two workspaces each), 2.3 GB per line, budget 16 GiB (LLAMA_PREFIX_MAX_MIB).
 Serving state left: ud on 192.168.64.1:8093 (`PORT=8093 PREFIX=1 perf/serve.sh ud`; status/stop need PORT=8093 too).
+
+## 2026-10-05 01:00: the refresh rule (owner: "Build the refresh rule while we wait for upstream") - BUILT + GATED on `exp/prefix-refresh`, worktree `~/play/llama.cpp-prefixrefresh`, NOT merged (merge = owner)
+
+Why: opencode's `<env>` block carries `Today's date` (unconditional in its binary, no config switch; the newer system-context
+path in the same binary is not wired in 1.18.34), so every project layer goes stale once a day and the dir fills with dead
+layers until the LRU budget. The server already writes the replacement on the first prefill of the day; the rule deletes the
+stale one at that moment.
+
+Rule (`prefix_refresh`, called from `prefix_evict` after every write): for the just-written save F, any server-made save S
+with neither a prefix of the other whose tokens differ from F by at most `LLAMA_PREFIX_REFRESH_DIFF` (32) tokens on each side
+after the common prefix and before the common suffix is a stale version of the same prompt: deleted together with the layers on
+it (`prefix_delete`, also used by the budget path). Parent kind is ignored (a layer's token list runs from 0), so a stale WHOLE
+save gives way to a new layer on the head. Two workspaces of one client differ by their project section (hundreds of tokens),
+clients differ by their tools, a client upgrade by its text: all stay. 0 disables.
+
+Gate (ud, the prod ud saves cloned to a scratch dir, experiment binary via `B=... SLOTDIR=... PORT=8093 PREFIX=1 perf/serve.sh
+ud`; fixtures `oc-idasql-00{2,4}-nextday.json` = the captures with the date line moved one day):
+- Arm A (same day, both opencode workspaces): layers restored, nothing written, nothing deleted.
+- Arm B (next day): llama.cpp - head `auto-7168` restored, 6976-token tail prefilled (58.0 s), new layer `auto-13312-4f2e..`
+  written, old `auto-13312-7450..` deleted ("13307 tokens shared, 5 / 5 differ after token 7192" = the date tokens);
+  image0 - head restored, 3860-token tail (32.0 s), new layer `auto-10240-1abf..` on the head, the old WHOLE `auto-10240-0c9c..`
+  deleted (first project re-layered; the dir went 2.3 -> 2.2 GB). pi's saves and the other workspace's untouched (6 files
+  before and after).
+- Arm C (cold restart): both new layers restore (93 / 96 ms), 832 / 788 tokens to prefill, 7.9 / 7.3 s; generated sha1 cold ==
+  warm (4d6520cef718, c558b82cb8be; the image0 next-day answer equals the same-day one, the date did not change the reply).
+Serving afterwards: prod binary back on the real ud saves (unchanged); the real dir self-cleans once this is merged and served.
+Cost of the date that remains: one tail prefill per workspace per day (32-58 s on opencode). Trap: zsh `$P args` does not split -
+call the driver through a function.

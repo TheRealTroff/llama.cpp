@@ -2338,11 +2338,81 @@ private:
         prefix_evict(name);
     }
 
+    // delete a save and every layer built on it (the scan would drop the orphans from the list, not from the disk)
+    void prefix_delete(const std::string & name, const char * why) {
+        std::vector<std::string> names = { name };
+        for (size_t i = 0; i < names.size(); ++i) {
+            for (const auto & cur : prefix_saves) {
+                if (cur.parent == names[i]) {
+                    names.push_back(cur.name);
+                }
+            }
+        }
+        for (const auto & n : names) {
+            const server_prefix_save * cur = prefix_find(n);
+            if (cur == nullptr) {
+                continue;
+            }
+            SRV_INF("prefix save %s deleted: %s%s%s\n", cur->name.c_str(), why, n == name ? "" : ", a layer on ", n == name ? "" : name.c_str());
+            std::error_code ec;
+            for (const char * sfx : { ".meta", "", ".ckpt", ".dft", ".spec" }) {
+                std::filesystem::remove(cur->path + sfx, ec);
+            }
+        }
+        prefix_dir_mtime = -1;
+        prefix_scan();
+    }
+
+    // refresh (2026-10-05): a save made by the server, neither a prefix of the just-written one nor containing it, whose tokens differ from it by at most LLAMA_PREFIX_REFRESH_DIFF (32) on each side after the common prefix and
+    // the common suffix is a stale version of the same prompt (opencode's "Today's date" in the <env> block, a reworded
+    // line) and is deleted at once with the layers on it. Two workspaces of one client differ by their project section
+    // (hundreds of tokens), a client upgrade by its text: those stay for the LRU budget. 0 disables.
+    void prefix_refresh(const std::string & keep) {
+        static const int max_diff = getenv("LLAMA_PREFIX_REFRESH_DIFF") ? atoi(getenv("LLAMA_PREFIX_REFRESH_DIFF")) : 32;
+        if (max_diff <= 0) {
+            return;
+        }
+        for (bool again = true; again; ) {
+            again = false;
+            const server_prefix_save * fresh = prefix_find(keep);
+            if (fresh == nullptr) {
+                return;
+            }
+            for (const auto & cur : prefix_saves) {
+                if (cur.name == keep || !cur.made_by_server) {
+                    continue; // any parent: a layer's tokens run from 0, so a stale whole save gives way to a layer on the head
+                }
+                const int32_t na  = (int32_t) cur.tokens.size();
+                const int32_t nb  = (int32_t) fresh->tokens.size();
+                const int32_t lcp = (int32_t) cur.tokens.get_common_prefix(fresh->tokens);
+                if (lcp >= na || lcp >= nb) {
+                    continue; // one contains the other: a head and a whole save of the same client
+                }
+                int32_t lcs = 0;
+                while (lcs < std::min(na, nb) - lcp && cur.tokens[na - 1 - lcs] == fresh->tokens[nb - 1 - lcs]) {
+                    lcs++;
+                }
+                const int32_t da = na - lcp - lcs;
+                const int32_t db = nb - lcp - lcs;
+                if (da > max_diff || db > max_diff) {
+                    continue;
+                }
+                char why[256];
+                snprintf(why, sizeof(why), "superseded by %s (%d tokens shared, %d / %d differ after token %d, LLAMA_PREFIX_REFRESH_DIFF %d)",
+                        keep.c_str(), lcp + lcs, da, db, lcp, max_diff);
+                prefix_delete(cur.name, why);
+                again = true;
+                break;
+            }
+        }
+    }
+
     // LLAMA_PREFIX_MAX_MIB (16384): over it, the least recently used saves that no other save builds on are deleted
     void prefix_evict(const std::string & keep) {
         static const uint64_t max_bytes = (uint64_t) (getenv("LLAMA_PREFIX_MAX_MIB") ? atoll(getenv("LLAMA_PREFIX_MAX_MIB")) : 16384) * 1024 * 1024;
         prefix_dir_mtime = -1;
         prefix_scan();
+        prefix_refresh(keep);
         while (true) {
             uint64_t total = 0;
             for (const auto & cur : prefix_saves) {
@@ -2371,14 +2441,10 @@ private:
             if (victim == nullptr) {
                 return;
             }
-            SRV_INF("prefix save %s deleted: %.1f MiB over the %.0f MiB budget (LLAMA_PREFIX_MAX_MIB)\n", victim->name.c_str(),
+            char why[128];
+            snprintf(why, sizeof(why), "%.1f MiB over the %.0f MiB budget (LLAMA_PREFIX_MAX_MIB), least recently used",
                     (total - max_bytes) / (1024.0 * 1024.0), max_bytes / (1024.0 * 1024.0));
-            std::error_code ec;
-            for (const char * sfx : { ".meta", "", ".ckpt", ".dft", ".spec" }) {
-                std::filesystem::remove(victim->path + sfx, ec);
-            }
-            prefix_dir_mtime = -1;
-            prefix_scan();
+            prefix_delete(victim->name, why);
         }
     }
 
