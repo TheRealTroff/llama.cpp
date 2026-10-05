@@ -9400,10 +9400,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
 
-    // activations beyond the half range (GGML_MM_TOKSCALE): n = 1 takes mul_mv (f32, the control), the rest the
-    // mm tile; 456 = the antares prompt (bounded last column tile), 100 rows = a bounded row tile.
+    // activations beyond the half range (GGML_MM_TOKSCALE): n = 1..8 take mul_mv / mul_mv_ext with f32 activations at
+    // this size (the f16y copy starts at 16M q8_0 weights; a 4096x4096 case fails there), the rest the mm tile;
+    // 456 = the antares prompt (bounded last column tile), 100 rows = a bounded row tile.
     // q8_0 only: the CPU f16 reference casts the activations to half too and overflows itself.
-    for (int64_t n : { 1, 64, 456 }) {
+    for (int64_t n : { 1, 2, 4, 8, 64, 456 }) {
         test_cases.emplace_back(new test_mul_mat_amax(GGML_TYPE_Q8_0, 2048, n, 4096, 150000.0f));
     }
     test_cases.emplace_back(new test_mul_mat_amax(GGML_TYPE_Q8_0, 100, 64, 256, 150000.0f));
