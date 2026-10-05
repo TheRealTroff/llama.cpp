@@ -4668,6 +4668,30 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// A few activation rows carry one value beyond the half range (the massive BOS activation of antares-1b,
+// -150129 in layer 4 ffn_down), the rest stay in [-1, 1]. Backends that stage activations as half overflow.
+struct test_mul_mat_amax : public test_mul_mat {
+    const float amax;
+
+    test_mul_mat_amax(ggml_type type_a, int64_t m, int64_t n, int64_t k, float amax)
+        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}), amax(amax) {}
+
+    std::string vars() override { return test_mul_mat::vars() + ",amax=" + std::to_string(amax); }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t);
+            if (strcmp(t->name, "b") == 0) {
+                const float v[2] = { -amax, 0.4f*amax };
+                for (int64_t i1 : { (int64_t) 0, n/2 }) {
+                    ggml_backend_tensor_set(t, &v[0], i1*t->nb[1] + (k/3)*sizeof(float),   sizeof(float));
+                    ggml_backend_tensor_set(t, &v[1], i1*t->nb[1] + (2*k/3)*sizeof(float), sizeof(float));
+                }
+            }
+        }
+    }
+};
+
 // Real UD weight fixtures, shared by the plain and stored-layout timing arms.
 struct test_mul_mat_ud_remaining : public test_mul_mat {
     const ggml_type plain;
@@ -9375,6 +9399,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+
+    // activations beyond the half range (GGML_MM_TOKSCALE): n = 1 takes mul_mv (f32, the control), the rest the
+    // mm tile; 456 = the antares prompt (bounded last column tile), 100 rows = a bounded row tile.
+    // q8_0 only: the CPU f16 reference casts the activations to half too and overflows itself.
+    for (int64_t n : { 1, 64, 456 }) {
+        test_cases.emplace_back(new test_mul_mat_amax(GGML_TYPE_Q8_0, 2048, n, 4096, 150000.0f));
+    }
+    test_cases.emplace_back(new test_mul_mat_amax(GGML_TYPE_Q8_0, 100, 64, 256, 150000.0f));
+    test_cases.emplace_back(new test_mul_mat_amax(GGML_TYPE_Q8_0, 2048, 64, 4096, 1.0f));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
 
     // m == 1, with n on both sides of MMVF_MAX_BATCH_SIZE (8): mmvf below, operand swap above

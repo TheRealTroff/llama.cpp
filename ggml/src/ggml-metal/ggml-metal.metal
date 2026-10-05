@@ -16186,6 +16186,36 @@ kernel void kernel_cvt_f32_f16_cont(
     }
 }
 
+// one simdgroup per src1 row: largest power of two s <= 1 with max|y|*s <= 65504 (the half max)
+kernel void kernel_mm_tsc_f32(
+        constant ggml_metal_kargs_mm_tsc & args,
+        device const char  * src1,
+        device       float * tsc,
+        uint   tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int i1 = tgpig*4 + sgitg;
+    if (i1 >= args.ne11) {
+        return;
+    }
+
+    device const float * y = (device const float *) (src1 + i1*args.nb11);
+
+    float amax = 0.0f;
+    for (int i = tiisg; i < args.ne10; i += 32) {
+        amax = max(amax, fabs(y[i]));
+    }
+    amax = simd_max(amax);
+
+    if (tiisg == 0) {
+        float s = 1.0f;
+        for (short k = 0; k < 64 && amax*s > 65504.0f; ++k) {
+            s *= 0.5f;
+        }
+        tsc[i1] = s;
+    }
+}
+
 typedef decltype(kernel_cpy_t_t<float, float>) kernel_cpy_t;
 
 template [[host_name("kernel_cpy_f32_f32")]]   kernel kernel_cpy_t kernel_cpy_t_t<float,   float>;
@@ -18574,6 +18604,12 @@ constant short FC_mul_mm_q6k [[function_constant(FC_MUL_MM + 12)]];
 constant bool  FC_mul_mm_q6k_set = is_function_constant_defined(FC_mul_mm_q6k);
 constant short FC_mul_mm_q6k_v   = FC_mul_mm_q6k_set ? FC_mul_mm_q6k : 0;
 
+// GGML_MM_TOKSCALE: src1 row t is multiplied by tsc[t] (a power of two, 1 when the row fits in half) before the
+// half cast, and dst column t is divided by it. Exact for every row with tsc == 1 (kernel_mm_tsc_f32 writes tsc).
+constant bool FC_mul_mm_tsc [[function_constant(FC_MUL_MM + 13)]];
+constant bool FC_mul_mm_tsc_set = is_function_constant_defined(FC_mul_mm_tsc);
+constant bool FC_mul_mm_tsc_v   = FC_mul_mm_tsc_set ? FC_mul_mm_tsc : false;
+
 template <typename type4x4>
 inline void dequantize_q4_0_soa_mm(
         device const char * row,
@@ -19111,6 +19147,7 @@ kernel void kernel_mul_mm(
         device const char * src0,
         device const char * src1,
         device       char * dst,
+        device const float * tsc,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -19235,6 +19272,7 @@ kernel void kernel_mul_mm(
         if (bc_step) {
             FOR_UNROLL (short jc = 0; jc < NR1/32; jc++) {
                 device const T1 * yj = (device const T1 *)((device const char *) y + 32*jc*args.nb11);
+                const T1 sj = FC_mul_mm_tsc_v ? (T1) tsc[min(r1 + lr1 + 32*jc, args.ne1 - 1)] : (T1) 1;
 
                 for (short i = 0; i < 8; ++i) {
                     const short sx = (tiitg%NL1);
@@ -19247,12 +19285,17 @@ kernel void kernel_mul_mm(
 
                     const short ib = (NR1/8)*sx + sy;
 
-                    *(sb + 64*ib + 8*ly + lx) = loop_k + iy + i < args.ne00 ? (S1) *(yj + i) : 0;
+                    if (FC_mul_mm_tsc_v) {
+                        *(sb + 64*ib + 8*ly + lx) = loop_k + iy + i < args.ne00 ? (S1) (*(yj + i) * sj) : 0;
+                    } else {
+                        *(sb + 64*ib + 8*ly + lx) = loop_k + iy + i < args.ne00 ? (S1) *(yj + i) : 0;
+                    }
                 }
             }
         } else {
             FOR_UNROLL (short jc = 0; jc < NR1/32; jc++) {
                 device const T1_2x4 * yj = (device const T1_2x4 *)((device const char *) y + 32*jc*args.nb11);
+                const T1 sj = FC_mul_mm_tsc_v ? (T1) tsc[min(r1 + lr1 + 32*jc, args.ne1 - 1)] : (T1) 1;
                 const short sx = (tiitg%NL1);
                 const short sy = (tiitg/NL1)/8 + 4*jc;
 
@@ -19263,7 +19306,11 @@ kernel void kernel_mul_mm(
 
                 const short ib = (NR1/8)*sx + sy;
 
-                *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = (S1_2x4)(*yj);
+                if (FC_mul_mm_tsc_v) {
+                    *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = (S1_2x4)((*yj) * sj);
+                } else {
+                    *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = (S1_2x4)(*yj);
+                }
             }
         }
 
@@ -19309,6 +19356,26 @@ kernel void kernel_mul_mm(
             (r1 + (NR1/2)*(sgitg >> 1)) * args.ne0 + im*args.ne1*args.ne0;
 
         mul_mm_store_direct(mc, C, args.ne0);
+
+        // rare: a scaled column in this tile is divided back in place (full tile here, so r1 + NR1 <= ne1)
+        bool tsc_any = false;
+        if (FC_mul_mm_tsc_v) {
+            FOR_UNROLL (short jc = 0; jc < NR1/32; jc++) {
+                tsc_any |= tsc[r1 + 32*jc + tiitg%32] != 1.0f;
+            }
+            tsc_any = simd_any(tsc_any);
+        }
+        if (tsc_any) {
+            threadgroup_barrier(mem_flags::mem_device);
+
+            device float * D = (device float *) dst + r0 + r1*args.ne0 + im*args.ne1*args.ne0;
+            for (int k = tiitg; k < NR1*NR0; k += 32*N_MM_SIMD_GROUP_X*N_MM_SIMD_GROUP_Y) {
+                const float s = tsc[r1 + k/NR0];
+                if (s != 1.0f) {
+                    D[(k/NR0)*args.ne0 + k%NR0] /= s;
+                }
+            }
+        }
     } else {
         // block is smaller than 64x32, we should avoid writing data outside of the matrix.
         // the half-accumulate variant always lands here (its tile converts to f32 on the way out)
@@ -19331,13 +19398,25 @@ kernel void kernel_mul_mm(
                 threadgroup vec<ACC, 4> * C4 = (threadgroup vec<ACC, 4> *) C;
 
                 int i = 0;
-                for (; i < nr0/4; i++) {
-                    *(D4 + i) = (float4) *(C4 + i);
-                }
+                if (FC_mul_mm_tsc_v) {
+                    const float s = tsc[r1 + j];
+                    for (; i < nr0/4; i++) {
+                        *(D4 + i) = (float4) *(C4 + i) / s;
+                    }
 
-                i *= 4;
-                for (; i < nr0; i++) {
-                    *(D + i) = (float) *(C + i);
+                    i *= 4;
+                    for (; i < nr0; i++) {
+                        *(D + i) = (float) *(C + i) / s;
+                    }
+                } else {
+                    for (; i < nr0/4; i++) {
+                        *(D4 + i) = (float4) *(C4 + i);
+                    }
+
+                    i *= 4;
+                    for (; i < nr0; i++) {
+                        *(D + i) = (float) *(C + i);
+                    }
                 }
             }
         }

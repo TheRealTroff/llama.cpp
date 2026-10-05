@@ -302,6 +302,13 @@ typedef struct {
     int64_t n;
 } ggml_metal_kargs_cvt_cont;
 
+// per-token power-of-two scale for the half-staged mul_mm tile (GGML_MM_TOKSCALE): one float per src1 row
+typedef struct {
+    int32_t  ne10;
+    int32_t  ne11;
+    uint64_t nb11;
+} ggml_metal_kargs_mm_tsc;
+
 typedef struct {
     int64_t  ne10;
     int64_t  ne11;
