@@ -3510,10 +3510,10 @@ static void ggml_metal_mul_mat_fold(const ggml_tensor * op, ggml_tensor & dstf, 
     dstf.src[1] = &src1f;
 }
 
-// per-token activation scale for the half-staged mul_mm tile (GGML_MM_TOKSCALE=1): a src1 row with a value
+// per-token activation scale in the half-staged mul_mm tile (GGML_MM_TOKSCALE=1): a src1 row with a value
 // beyond the half range (a massive activation, e.g. antares-1b BOS at -150129) is scaled by a power of two
-// before the cast and its dst column scaled back. Rows that fit keep scale 1 and stay byte-identical.
-// Used by the alloc-size query and the encoder, so both see the same route.
+// before the cast and its dst column scaled back, found inside the tile. Rows that fit stay byte-identical.
+// Also read by the F16B gate (the f16 cast would overflow first), so alloc size and encode agree.
 static bool ggml_metal_mul_mat_use_tsc(const ggml_tensor * op) {
     static const int env = getenv("GGML_MM_TOKSCALE") ? atoi(getenv("GGML_MM_TOKSCALE")) : 0;
     static const int ne11_mm_min = getenv("GGML_MM_MIN") ? atoi(getenv("GGML_MM_MIN")) : 8;
@@ -3599,11 +3599,6 @@ size_t ggml_metal_op_mul_mat_extra_src1f16(const ggml_tensor * op) {
         return 0;
     }
     return GGML_PAD(ggml_nelements(op->src[1])*sizeof(ggml_fp16_t), 32);
-}
-
-// the per-token scales live after dst and the f16 activation scratch
-size_t ggml_metal_op_mul_mat_extra_tsc(const ggml_tensor * op) {
-    return ggml_metal_mul_mat_use_tsc(op) ? GGML_PAD(op->src[1]->ne[1]*sizeof(float), 32) : 0;
 }
 
 static bool ggml_metal_mul_mat_soa_w4_rows(int64_t ne01) {
@@ -4582,38 +4577,9 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx, ggml_tensor 
             bid_src1 = bid_y16;
         }
 
-        ggml_metal_buffer_id bid_tsc = ggml_metal_get_buffer_id(op);
         const bool use_tsc = ggml_metal_mul_mat_use_tsc(op) && !props_dev->has_tensor;
-        // probes only (overflow stays): =2 the pre-pass and its barrier, then the plain tile; =4 the pre-pass
-        // without the barrier; =5 the barrier after an empty pre-pass
-        static const int  tsc_probe = getenv("GGML_MM_TOKSCALE") ? atoi(getenv("GGML_MM_TOKSCALE")) : 0;
-        static const bool tsc_probe_prepass = tsc_probe >= 2;
-        if (use_tsc) {
-            assert(ggml_metal_op_mul_mat_extra_tsc(op) != 0);
 
-            bid_tsc.offs += ggml_nbytes(op) + ggml_metal_op_mul_mat_extra_src1f16(op);
-
-            auto pipeline_tsc = ggml_metal_library_get_pipeline_mm_tsc(lib);
-
-            ggml_metal_kargs_mm_tsc targs = {
-                /*.ne10 =*/ (int32_t) ne10,
-                /*.ne11 =*/ (int32_t) ne11,
-                /*.nb11 =*/ nb11,
-            };
-
-            ggml_metal_encoder_set_pipeline(enc, pipeline_tsc);
-            ggml_metal_encoder_set_bytes   (enc, &targs, sizeof(targs), 0);
-            ggml_metal_encoder_set_buffer  (enc, bid_src1, 1);
-            ggml_metal_encoder_set_buffer  (enc, bid_tsc,  2);
-
-            ggml_metal_encoder_dispatch_threadgroups(enc, tsc_probe == 5 ? 1 : (ne11 + 3)/4, 1, 1, 32, 4, 1);
-
-            if (tsc_probe != 4) {
-                ggml_metal_op_concurrency_reset(ctx);
-            }
-        }
-
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mm(lib, op, use_f16b ? GGML_TYPE_F16 : GGML_TYPE_COUNT, use_tsc && !tsc_probe_prepass);
+        auto pipeline = ggml_metal_library_get_pipeline_mul_mm(lib, op, use_f16b ? GGML_TYPE_F16 : GGML_TYPE_COUNT, use_tsc);
 
         ggml_metal_kargs_mul_mm args = {
             /*.ne00 =*/ ne00,
@@ -4637,7 +4603,6 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx, ggml_tensor 
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
         ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
-        ggml_metal_encoder_set_buffer  (enc, bid_tsc,  4);
 
         const size_t smem = pipeline.smem;
 

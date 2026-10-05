@@ -1199,17 +1199,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext(ggml_
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mm_tsc(ggml_metal_library_t lib) {
-    const char * name = "kernel_mm_tsc_f32";
-
-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
-    if (!res.pipeline) {
-        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
-    }
-
-    return res;
-}
-
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_metal_library_t lib, const ggml_tensor * op, ggml_type tsrc1_override, bool tsc) {
     char base[256];
     char name[256];
@@ -1266,12 +1255,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         } else if (n64_f32) {
         snprintf(base, 256, "kernel_mul_mm_n64_%s_%s", ggml_type_name(tbase), ggml_type_name(tsrc1));
     } else {
-        snprintf(base, 256, "kernel_mul_mm_%s_%s", ggml_type_name(tbase), ggml_type_name(tsrc1));
+        snprintf(base, 256, "kernel_mul_mm_%s_%s%s", ggml_type_name(tbase), ggml_type_name(tsrc1), tsc ? "_tsc" : "");
     }
     static const bool kq_exact = !getenv("GGML_KQ_SOA_EXACT") || atoi(getenv("GGML_KQ_SOA_EXACT")) != 0;   // default on (see the ext builder)
     const bool kq_exact_here = kq_exact && tsrc0 == GGML_TYPE_Q4_K_SOA;
-    snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d_soa=%d%s%s",
-             base, bc_inp, bc_out, ne12, ne13, r2, r3, soa, kq_exact_here ? "_exact" : "", tsc ? "_tsc" : "");
+    snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d_soa=%d%s",
+             base, bc_inp, bc_out, ne12, ne13, r2, r3, soa, kq_exact_here ? "_exact" : "");
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1286,9 +1275,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         ggml_metal_cv_set_bool (cv, soa,   FC_MUL_MM + 6);
         if (kq_exact_here) {
             ggml_metal_cv_set_bool(cv, true, FC_MUL_MM + 7);
-        }
-        if (tsc) {
-            ggml_metal_cv_set_bool(cv, true, FC_MUL_MM + 13);
         }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
@@ -1307,6 +1293,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         res.nr1 = (n64 || n64_f32) ? 64 : 32;
 
         res.smem = n64 || n64_f32 || bc_out ? 8192 : (4096 + 2048);
+        if (tsc) {
+            res.smem = std::max<size_t>(res.smem, 4096 + 2048 + 16); // the overflow flag after sb
+        }
     }
 
     res.nsg = N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
