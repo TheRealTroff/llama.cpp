@@ -321,7 +321,36 @@ llama_kv_cache::llama_kv_cache(
             n_head_kv_hm = n_head_kv_hm == 0 ? nh : (n_head_kv_hm == nh ? nh : UINT32_MAX);
         }
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_2d(ctx, type_k, n_embd_k_gqa, n_cells) : nullptr;
+        // LLAMA_KV_K_LAYER_TYPES="<il>=<type>,<a>-<b>=<type>,...": per-layer K cache type override. A diagnostic for
+        // which layers' keys carry the cost of a quantized K cache (kvquant-experiments/results/kld-antares-oct06.md:
+        // antares layer 0 / KV head 0 under 4-bit K). Cell-major layout only (head-major needs one type).
+        ggml_type layer_type_k = type_k;
+        if (const char * env = getenv("LLAMA_KV_K_LAYER_TYPES")) {
+            const std::string spec(env);
+            size_t i = 0;
+            while (i < spec.size()) {
+                size_t j = spec.find(',', i);
+                if (j == std::string::npos) j = spec.size();
+                const std::string tok = spec.substr(i, j - i);
+                i = j + 1;
+                const size_t eq = tok.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string rng = tok.substr(0, eq), tn = tok.substr(eq + 1);
+                const size_t dash = rng.find('-');
+                const int a = atoi(rng.substr(0, dash).c_str());
+                const int b = dash == std::string::npos ? a : atoi(rng.substr(dash + 1).c_str());
+                if ((int) il < a || (int) il > b) continue;
+                for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+                    const char * n = ggml_type_name((ggml_type) t);
+                    if (n && tn == n) layer_type_k = (ggml_type) t;
+                }
+            }
+            if (layer_type_k != type_k) {
+                LLAMA_LOG_INFO("%s: layer %3d: K cache type %s (LLAMA_KV_K_LAYER_TYPES)\n", __func__, il, ggml_type_name(layer_type_k));
+            }
+        }
+
+        ggml_tensor * k = has_k ? ggml_new_tensor_2d(ctx, layer_type_k, n_embd_k_gqa, n_cells) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_2d(ctx, layer_type_v, n_embd_v_gqa, n_cells) : nullptr;
 
         has_k && ggml_format_name(k, "cache_k_l%d", il);
