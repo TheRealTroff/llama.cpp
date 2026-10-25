@@ -1,4 +1,4 @@
-# Split-K q4_0 skinny tile for the attn_k/attn_v rows - checked against the group wall: PRICED 0.4-0.7 ms/round (0.4-0.6%), a lineage, adoption = owner (2026-10-25 night)
+# Split-K q4_0 skinny tile for the attn_k/attn_v rows - checked against the group wall: PRICED 0.4-0.7 ms/round (0.4-0.6%), a lineage - NOT ADOPTED (owner 2026-10-25 night: "the knowledge was the prize"), parked
 
 Owner: "Build the split-K k/v form and check it against the group wall. If for no other reason than to have something to
 compare to." Branch `exp/kv-splitk`, worktree `llama.cpp-kvsplitk`, off prod `55ba04ef0` (the census-groups merge). The first
@@ -96,5 +96,5 @@ arm, gated by the canonical sha pair + replay gate on q4). What the exercise bou
 per-op profile said -6 ms/round, the anchor said "-0..-2 ms depending on the machine's mood", the group walls said -0.4..-0.7 and which
 group it came from; and the correction that the k/v exposure is contention, not chain length.
 
-Worktree `llama.cpp-kvsplitk` left in place for the decision; park = remove it, keep the branch. Scratch: `kvsplitk-iso.sh`,
+Owner: "No, the knowledge was the prize." PARKED: worktree removed, branch `exp/kv-splitk` kept. Scratch: `kvsplitk-iso.sh`,
 `kvsplitk-eval.sh`, `kvsplitk-groups.sh` in the session scratchpad; results `kvquant-experiments/results/kvsplitk-oct25-*`.
