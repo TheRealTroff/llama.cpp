@@ -11,7 +11,7 @@
 #                                 upper bound of any replacement; output is GARBAGE, so read the ROUND (dec_syn_tg +
 #                                 draft_call), never its t/s (acceptance changes with the text)
 # The verdict is the round time of the pinned width-8 verify: sha must hold on the small* arms.
-#   TAG=gdnshadow-<date>  PASSES=2  LINES_RUN="q4 ud"  NPRED=300  PORT=8093
+#   TAG=gdnshadow-<date>  PASSES=2  LINES_RUN="q4 ud"  NPRED=300  PORT=8093  SKIP_ROWS=48|1024  MVNC_ARMS=0|1
 # LINES_RUN, not LINES (zsh owns LINES). Run detached (nohup ... & disown); the log is the table.
 set -u
 if [ -z "${CAFFEINATED:-}" ]; then
@@ -28,6 +28,8 @@ NPRED=${NPRED:-300}
 KV=${KV:-turbo4}
 LV=${LV:-3}
 PORT=${PORT:-8093}
+SKIP_ROWS=${SKIP_ROWS:-48}   # the census row under test: 48 = ssm_beta/ssm_alpha (Oct 25), 1024 = attn_k/attn_v
+MVNC_ARMS=${MVNC_ARMS:-0}   # 1 adds the Aug 22 mv-nc route arms on q4 (only meaningful for SKIP_ROWS=48)
 export PICK_SPEC_EV=0   # fixed depth: width 8 on every round, never the controller
 source "$B/perf/pick.sh"
 PROMPT_FILE=$(pick_prompt "${PROMPT:-/Users/troff/play/benchprompt.txt}")
@@ -37,7 +39,7 @@ echo "=== GDN projection shadow: $TAG ==="
 echo "repo   : $B"
 echo "commit : $(git -C "$B" rev-parse --short HEAD) on $(git -C "$B" rev-parse --abbrev-ref HEAD) ($(git -C "$B" status --porcelain | wc -l | tr -d ' ') files dirty)"
 echo "binary : $(date -r "$BIN/llama-server" '+%Y-%m-%d %H:%M')  libggml-metal $(date -r "$BIN/libggml-metal.dylib" '+%Y-%m-%d %H:%M')"
-echo "lines  : $LINES_RUN   depth: $DEPTH (verify width $((DEPTH+1)))   kv: $KV   npred: $NPRED   passes: $PASSES"
+echo "lines  : $LINES_RUN   depth: $DEPTH (verify width $((DEPTH+1)))   kv: $KV   npred: $NPRED   passes: $PASSES   skip rows: $SKIP_ROWS   mv-nc arms: $MVNC_ARMS"
 echo "prompt : $PROMPT_FILE (PICK_CHAT=$PICK_CHAT)"
 if lsof -ti :"$PORT" >/dev/null 2>&1; then echo "ABORT: port $PORT busy" >&2; exit 1; fi
 
@@ -93,13 +95,13 @@ for p in $(seq 1 "$PASSES"); do
   for line in $LINES_RUN; do
     echo; echo "--- pass $p, $line, width $((DEPTH+1)) ---"
     run_arm "$line" "control-p$p"
-    if [ "$line" = q4 ]; then
+    if [ "$line" = q4 ] && [ "$MVNC_ARMS" = 1 ]; then
       run_arm "$line" "small48-p$p"   GGML_MV_NC_SMALL=48
       run_arm "$line" "control2-p$p"
       run_arm "$line" "small2048-p$p" GGML_MV_NC_SMALL=2048
       run_arm "$line" "control3-p$p"
     fi
-    run_arm "$line" "skip48-p$p"      GGML_MM_SKIP_NE01=48
+    run_arm "$line" "skip$SKIP_ROWS-p$p"  GGML_MM_SKIP_NE01="$SKIP_ROWS"
   done
 done
 echo; echo "=== done $(date) === logs: $OUT/$TAG-*"
