@@ -4146,18 +4146,21 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx, ggml_tensor 
         ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
         uint64_t nb01_eff = nb01;
 
+        // GGML_MM_SKINNY_KS=2|4|8: the split-K q4_0 skinny tile for the plain-q4_0 rows with ne01 <= GGML_MM_SKINNY_KS_NE01
+        // (default 1024: the attn_k/attn_v rows and the 48-row GDN projections of the q4 line, perf/kv-splitk.md) - KS K-slices
+        // per threadgroup, summed in slice order (a numerics lineage: not byte-identical to the unsplit tile). It reads the
+        // ORIGINAL q4_0 rows: decided before the repack helper, which would otherwise hand these rows its deinterleaved side
+        // copy (rows under 16M are outside the SoA whitelist, so in the graph they run the _di tile)
+        static const int env_skinny_ks      = getenv("GGML_MM_SKINNY_KS")      ? atoi(getenv("GGML_MM_SKINNY_KS"))      : 0;
+        static const int env_skinny_ks_ne01 = getenv("GGML_MM_SKINNY_KS_NE01") ? atoi(getenv("GGML_MM_SKINNY_KS_NE01")) : 1024;
+        const bool use_ks = (env_skinny_ks == 2 || env_skinny_ks == 4 || env_skinny_ks == 8) && !stored_soa_skinny && !generic_skinny &&
+                            op->src[0]->type == GGML_TYPE_Q4_0 && ne11 <= 8 && ne01 <= env_skinny_ks_ne01 && ne00 % (64*env_skinny_ks) == 0;
+
         bool repack_soa = stored_soa_skinny;
-        const bool use_di = stored_soa_skinny ? true : generic_skinny ? false :
+        const bool use_di = stored_soa_skinny ? true : (generic_skinny || use_ks) ? false :
             ggml_metal_op_mul_mat_try_repack_q4_0(ctx, op, bid_src0, nb01_eff, &repack_soa);
 
         const bool use_n16 = env_skinny_n16 && repack_soa && ne11 > 8 && ne11 <= 16;
-        // GGML_MM_SKINNY_KS=2|4|8: the split-K q4_0 skinny tile for the plain-q4_0 rows with ne01 <= GGML_MM_SKINNY_KS_NE01
-        // (default 1024: the attn_k/attn_v rows, perf/kv-splitk.md) - KS K-slices per threadgroup, summed in slice order
-        // (a numerics lineage: not byte-identical to the unsplit tile)
-        static const int env_skinny_ks      = getenv("GGML_MM_SKINNY_KS")      ? atoi(getenv("GGML_MM_SKINNY_KS"))      : 0;
-        static const int env_skinny_ks_ne01 = getenv("GGML_MM_SKINNY_KS_NE01") ? atoi(getenv("GGML_MM_SKINNY_KS_NE01")) : 1024;
-        const bool use_ks = (env_skinny_ks == 2 || env_skinny_ks == 4 || env_skinny_ks == 8) && !use_n16 && !repack_soa && !use_di &&
-                            op->src[0]->type == GGML_TYPE_Q4_0 && ne01 <= env_skinny_ks_ne01 && ne00 % (64*env_skinny_ks) == 0;
         auto pipeline = use_ks     ? ggml_metal_library_get_pipeline_mul_mm_skinny_ks(lib, op, env_skinny_ks) :
                         use_n16    ? ggml_metal_library_get_pipeline_mul_mm_skinny_soa_n16(lib, op) :
                         repack_soa ? ggml_metal_library_get_pipeline_mul_mm_skinny_soa(lib, op) :
