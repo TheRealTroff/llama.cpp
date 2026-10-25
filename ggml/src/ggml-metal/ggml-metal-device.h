@@ -201,6 +201,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q4
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_nc         (ggml_metal_library_t lib, const struct ggml_tensor * op, int nc);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny     (ggml_metal_library_t lib, const struct ggml_tensor * op, bool di);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny_soa (ggml_metal_library_t lib, const struct ggml_tensor * op);
+// split-K q4_0 skinny tile, ks K-slices per threadgroup (GGML_MM_SKINNY_KS, perf/kv-splitk.md)
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny_ks  (ggml_metal_library_t lib, const struct ggml_tensor * op, int ks);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny_soa_n16(ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op, bool di);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm            (ggml_metal_library_t lib, const struct ggml_tensor * op, enum ggml_type tsrc1_override /* GGML_TYPE_COUNT = src1's type */);

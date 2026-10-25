@@ -19496,6 +19496,152 @@ kernel void kernel_mul_mm_skinny_q4_0_f32(
     }
 }
 
+// split-K form of the q4_0 skinny tile (perf/kv-splitk.md, 2026-10-25): the same 32 rows x 8 cols tile, but the
+// threadgroup holds KS pairs of simdgroups and pair ks walks only its K-slice [ks*ne00/KS, (ks+1)*ne00/KS) with its own
+// A/B staging region, so a 1024-row dispatch keeps KS times the loads in flight per threadgroup and each pair's dependency
+// chain is 1/KS as long. The partial tiles are summed in threadgroup memory in slice order (deterministic, but a different
+// K summation order from the unsplit kernel - a numerics lineage, not byte-identical). 64*KS threads, KS*5120 B shmem,
+// requires ne00 % (64*KS) == 0.
+template<short KS>
+kernel void kernel_mul_mm_skinny_q4_0_f32_ks(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+
+    constexpr int NR0 = 32;
+    constexpr int NR1 = 8;
+    constexpr int NK  = 64;
+
+    const short ks  = tiitg/64;        // this thread's K-slice
+    const short t   = tiitg%64;        // thread index within the slice's 64-thread tile
+    const short sgl = sgitg%2;         // simdgroup within the slice (rows 0-15 / 16-31)
+
+    threadgroup half * sa = (threadgroup half *)(shmem + ks*5120);          // NR0 x NK = 4096 B
+    threadgroup half * sb = (threadgroup half *)(shmem + ks*5120 + 4096);   // NK x 8   = 1024 B
+
+    const int im = tgpig.z;
+    const int r0 = tgpig.y*NR0;
+    const int r1 = tgpig.x*NR1;
+
+    const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
+    const short nr1 = (args.ne1 - r1 < NR1) ? (args.ne1 - r1) : NR1;
+
+    const short ar  = t/2;
+    const short il0 = t%2;
+    const short lr0 = ar < nr0 ? ar : nr0 - 1;
+
+    const int i12 = im % FC_mul_mm_ne12;
+    const int i13 = im / FC_mul_mm_ne12;
+
+    const uint64_t offset0 = (i12/FC_mul_mm_r2)*args.nb02 + (i13/FC_mul_mm_r3)*args.nb03;
+
+    const int KSL = args.ne00/KS;      // this slice's K extent (a multiple of NK)
+
+    device const block_q4_0 * x = (device const block_q4_0 *)(src0 + args.nb01*(r0 + lr0) + offset0) + il0 + ks*(KSL/32);
+
+    const short bcol = (short)(t/4) < nr1 ? (short)(t/4) : nr1 - 1;
+    const short bsx  = t%4;
+
+    device const float * y = (device const float *)(src1
+        + args.nb13*i13
+        + args.nb12*i12
+        + args.nb11*(r1 + bcol)
+        + args.nb10*(16*bsx)) + ks*KSL;
+
+    simdgroup_half8x8 ma[2];
+    simdgroup_half8x8 mb;
+
+    simdgroup_float8x8 mc[2];
+    mc[0] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    mc[1] = make_filled_simdgroup_matrix<float, 8>(0.f);
+
+    // prefetch slice 0
+    half4x4 ta0;
+    half4x4 ta1;
+    dequantize_q4_0(x, 0, ta0);
+    dequantize_q4_0(x, 1, ta1);
+    x += NK/32;
+
+    for (int loop_k = 0; loop_k < KSL; loop_k += NK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        threadgroup half4 * pa = (threadgroup half4 *)(sa + ar*NK + 32*il0);
+        pa[0] = ta0[0];
+        pa[1] = ta0[1];
+        pa[2] = ta0[2];
+        pa[3] = ta0[3];
+        pa[4] = ta1[0];
+        pa[5] = ta1[1];
+        pa[6] = ta1[2];
+        pa[7] = ta1[3];
+
+        if (t < 4*NR1) {
+            FOR_UNROLL (short j = 0; j < 16; ++j) {
+                sb[(16*bsx + j)*NR1 + t/4] = (half) y[j];
+            }
+        }
+
+        y += NK;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // prefetch slice t+1 while the MACs below run
+        if (loop_k + NK < KSL) {
+            dequantize_q4_0(x, 0, ta0);
+            dequantize_q4_0(x, 1, ta1);
+            x += NK/32;
+        }
+
+        threadgroup const half * lsma = sa + 16*sgl*NK;
+
+        FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
+            simdgroup_barrier(mem_flags::mem_none);
+
+            simdgroup_load(ma[0], lsma + 8*ik,        NK,  0, false);
+            simdgroup_load(ma[1], lsma + 8*NK + 8*ik, NK,  0, false);
+            simdgroup_load(mb,    sb + 8*ik*NR1,      NR1, 0, false);
+
+            simdgroup_barrier(mem_flags::mem_none);
+
+            simdgroup_multiply_accumulate(mc[0], ma[0], mb, mc[0]);
+            simdgroup_multiply_accumulate(mc[1], ma[1], mb, mc[1]);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // partial tiles: slice ks at temp_all + ks*NR0*NR1
+    threadgroup float * temp_all = (threadgroup float *) shmem;
+
+    simdgroup_store(mc[0], temp_all + ks*NR0*NR1 + (16*sgl + 0)*NR1, NR1, 0, false);
+    simdgroup_store(mc[1], temp_all + ks*NR0*NR1 + (16*sgl + 8)*NR1, NR1, 0, false);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0) {
+        for (short j = tiitg; j < nr1; j += 32) {
+            device float * D = (device float *) dst + r0 + (r1 + j)*args.ne0 + im*args.ne1*args.ne0;
+
+            for (short i = 0; i < nr0; ++i) {
+                float acc = temp_all[i*NR1 + j];
+                FOR_UNROLL (short k = 1; k < KS; ++k) {
+                    acc += temp_all[k*NR0*NR1 + i*NR1 + j];
+                }
+                D[i] = acc;
+            }
+        }
+    }
+}
+
+template [[host_name("kernel_mul_mm_skinny_q4_0_f32_ks2")]] kernel void kernel_mul_mm_skinny_q4_0_f32_ks<2>(constant ggml_metal_kargs_mul_mm &, device const char *, device const char *, device char *, threadgroup char *, uint3, ushort, ushort);
+template [[host_name("kernel_mul_mm_skinny_q4_0_f32_ks4")]] kernel void kernel_mul_mm_skinny_q4_0_f32_ks<4>(constant ggml_metal_kargs_mul_mm &, device const char *, device const char *, device char *, threadgroup char *, uint3, ushort, ushort);
+template [[host_name("kernel_mul_mm_skinny_q4_0_f32_ks8")]] kernel void kernel_mul_mm_skinny_q4_0_f32_ks<8>(constant ggml_metal_kargs_mul_mm &, device const char *, device const char *, device char *, threadgroup char *, uint3, ushort, ushort);
+
 // generic skinny simdgroup-matrix matmul over any 16*nl-element block format (perf/ud-model.md
 // step 5, GGML_MM_SKINNY_GEN=N). Same tile and pipeline as kernel_mul_mm_skinny_q4_0_f32 above
 // (32 rows x 8 cols, K-slice 64, 64 threads / 2 simdgroups, slice t+1 dequantized in registers
