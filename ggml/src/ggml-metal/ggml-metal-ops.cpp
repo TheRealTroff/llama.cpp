@@ -3856,6 +3856,17 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx, ggml_tensor 
     GGML_ASSERT(ne12 % ne02 == 0);
     GGML_ASSERT(ne13 % ne03 == 0);
 
+    // GGML_MM_SKIP_NE01=<rows>: deletion probe (perf/gdn-proj-shadow.md, 2026-10-25). A MUL_MAT whose weight has
+    // exactly this many output rows is NOT encoded at decode widths 2..8 (dst keeps stale memory, output is garbage):
+    // prices what the whole op costs on the wall under the concurrent encoder - the upper bound any replacement
+    // kernel for that shape could return. Prefill (ne11 > 8) and width 1 are untouched. Never in a pick.
+    {
+        static const int env_skip_ne01 = getenv("GGML_MM_SKIP_NE01") ? atoi(getenv("GGML_MM_SKIP_NE01")) : 0;
+        if (env_skip_ne01 > 0 && ne01 == env_skip_ne01 && ne11 >= 2 && ne11 <= 8) {
+            return 1;
+        }
+    }
+
     const int16_t r2 = ne12/ne02;
     const int16_t r3 = ne13/ne03;
 
