@@ -1,4 +1,4 @@
-# The 5120x48 GDN projections: is their census time on the wall? (2026-10-25, CLOSED: no)
+# The small-op census rows: is their time on the wall? 5120x48 GDN projections (CLOSED: no), 5120x1024 k/v (q4: 1 ms, 0.9%) - 2026-10-25
 
 The Oct 24 census (`kernel-census.md`, dated section) charges the two GDN projections per layer, `ssm_beta` and
 `ssm_alpha` (`MUL_MAT q4_0|q8_0 s0=[5120,48] s1=[5120,8]`, 96 calls per round), 70-85 us per call at width 8 = 54x the
@@ -63,6 +63,33 @@ three controls per pass, ud one). Controls: q4 105.96/105.67/105.95 (pass 1), 10
 `kernel-census.md` carries the pointer. The next census reading in line is the q4 `q4_0 5120x1024 n=8` row (1.7%
 serialized) - same shadow question first (`GGML_MM_SKIP_NE01=1024` is one arm away), then the Turbo4 prefill FA kernel
 (1.47x roof, 2.7x class-best instructions), which sits on the serial chain and is the long-context lever.
+
+## Second row, same question: `q4_0 5120x1024 n=8` (attn_k/attn_v), `gdnshadow-oct25-kv`, 09:02-09:18
+
+Census: q4 `mul_mm_skinny_q4_0_f32` 74 us/call, 5.5x floor, 65% stall, 32 calls = 2.4 ms/round (1.7% serialized); not a
+top row on ud (its k/v tensors are K-quants). Target carries 34 such tensors, the drafter 10 (all q4_0), so
+`GGML_MM_SKIP_NE01=1024` hits both; `dec_syn_tg` isolates the target. The skipped K/V feed the attention cache, so the
+output collapses (NaN logits -> an invalid token -> `Invalid input batch` after ~262 rounds); every timed round is still
+a width-8 verify, so the GPU wait stands and the t/s column is void.
+
+| line | pass | control dec_syn_tg | skip1024 | delta | charge |
+|---|---|--:|--:|--:|--:|
+| q4 | 1 | 106.31 | 105.25 | **-1.06** | 2.4 ms |
+| q4 | 2 | 106.97 | 105.89 | **-1.08** | 2.4 ms |
+| ud | 1 | 136.51 | 136.73 | +0.22 | - |
+| ud | 2 | 136.58 | 136.74 | +0.16 | - |
+
+- **q4: ~45% of this row IS on the wall** - 1.07 ms per round, reproduced to 0.02 ms across the passes = 0.9% of the 121 ms
+  round. Unlike the 48-row projections, k and v run next to attn_q (`[5120,12288]`-class) and their 32-threadgroup
+  starvation chain outlasts part of the concurrency group. Upper bound of any replacement kernel: 1.07 ms (a kernel at the
+  byte floor); a realistic 2x-floor form ~0.6-0.8 ms (0.5-0.7%). The one existing alternative, the mv-nc nc8 route, was
+  measured in the first run (small2048 arm): it LOSES 0.25-0.93 ms of verify wait on these rows. So the prize needs a new
+  form - a split-K or 16-row skinny tile for ne01 <= 1024 at widths 6-8 - for under 1% on q4 only. Ranked small; owner.
+- **ud: nothing** (+0.2 ms, noise). The ud k/v rows are hidden.
+
+Updated reading rule for the census table: the skip arm is cheap (20 min for both lines, two passes) and the shadow is
+row-specific - 85-100% for the 48-row GDN projections, ~55% for the 1024-row k/v - so no fixed discount applies; measure
+each small-op row before pricing a kernel for it.
 
 **Method kept:** `GGML_MM_SKIP_NE01=<rows>` (this branch, `ggml_metal_op_mul_mat_impl`) prices any matmul shape's shadow in
 one arm: skip it, read the pinned round. A per-call or census number for a small op is a claim about the wall only
