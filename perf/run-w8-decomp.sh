@@ -17,7 +17,7 @@ if [ -z "${CAFFEINATED:-}" ]; then
 fi
 B=${B:-/Users/troff/play/llama.cpp-prod}
 BIN=$B/build/bin
-OUT=/Users/troff/play/kvquant-experiments/results
+OUT=${OUT:-/Users/troff/play/kvquant-experiments/results}
 TAG=${TAG:-w8decomp-$(date +%m%d-%H%M)}
 LINES=${LINES:-ud q4}
 DEPTHS=${DEPTHS:-7 3}

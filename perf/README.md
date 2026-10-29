@@ -3,6 +3,8 @@
 Small-batch Metal decode and speculative-decoding work on Qwen3.8-27B, M4 Pro (20-core
 GPU, 273 GB/s), macOS 26.5.2.
 
+**Prediction experiments:** [prediction-lab.md](prediction-lab.md) defines a bounded calibration, frozen prediction, and held-out measurement workflow. The [October 27 pilot](prediction-pilot-oct27.md) rejected additive and proportional models for the combined cache/allocation probe; graph transfer is prepared separately.
+
 **Ranked history of what moved single-stream decode: `what-moved-the-needle.md`**
 (2026-09-05). Read it before proposing a lever - it lists what paid, what was closed, and
 the two decisions that mattered as much as the kernels.
