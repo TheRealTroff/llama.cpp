@@ -12,7 +12,7 @@ PIPE_OP = {12104: 'CVT', 12105: 'CVT', 12107: 'CVT', 12108: 'CVT', 10225: 'CVT',
            3329: 'FP32', 3320: 'FP32', 3328: 'FP32', 2276: 'FP32',                             # f32 -> half convert, f32 mul forms (full rate)
            1037: 'FP32', 1038: 'FP32', 1028: 'FP32', 1020: 'FP32', 1021: 'FP32',
            820: 'FP16', 821: 'FP16', 796: 'FP16', 798: 'FP16', 884: 'FP16',
-           2884: 'MMA', 860: 'MMA',
+           2884: 'MMA', 860: 'MMA', 2868: 'MMA', 2864: 'MMA',   # 2864: a third operand form (probe arm 4's PV); 2868: the PV-form MMA of the FA decode tile (A from a tile load, B a register half2) - fa decode 2026-10-31
            17165: 'BFEI', 17166: 'BFE', 17168: 'SHF', 17195: 'SHF', 442: 'SHF',
            443: 'INT', 444: 'INT', 445: 'INT', 447: 'INT', 454: 'INT', 17880: 'INT', 15311: 'INT', 15230: 'INT', 15320: 'INT', 14468: 'INT',
            12288: 'INT', 12289: 'INT', 12290: 'INT', 12300: 'INT', 12591: 'INT', 12594: 'INT', 16957: 'INT', 610: 'INT', 14977: 'INT', 14980: 'INT', 14981: 'INT',
@@ -28,6 +28,9 @@ MERGE = {'MMA': 'FP16', 'TST2': 'TST', 'TST16': 'TST', 'CVT': 'INT', 'BFE': 'INT
 def classify(i):
     """-> (subpipe, pipe, port cost ns) for one join instruction {'op', 'text'}."""
     m = MEMRE.search(i['text'])
+    if not m and '%stack' in i['text']:   # register spill traffic (the NSG 4 FA tile: 148 fills per chunk) - priced as device L1 loads / stores
+        p = 'DLD' if '(load' in i['text'] else 'DST'
+        return p, MERGE.get(p, p), COST[p]
     if m:
         kind, space = m.group(1), m.group(2)
         if kind == 'load': p = 'DLD' if space == '1' else 'CLD' if space == '2' else 'TLD'

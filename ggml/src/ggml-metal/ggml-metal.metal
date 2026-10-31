@@ -25,6 +25,21 @@ using namespace metal;
 
 #define FOR_UNROLL(x) _Pragma("clang loop unroll(full)") for (x)
 
+// exp/fa-decode-model deletion probes (perf/kernel-perf-model.md fa decode, 2026-10-31; the hook of exp/fa-decode-200k 6e53f9d07):
+// GGML_METAL_PROBE=<n> in the environment defines this macro at the runtime compile; every value but 0 produces GARBAGE output
+// and prices one deletion in the Turbo4 TR decode tile: 1 = no Q^T tile loads in QK (filled tiles), 2 = no online softmax
+// (P = raw scores), 3 = no chunk barriers, 4 = no table lookup in the dequant (bytes and norms still loaded), 5 = no mask
+// staging/add on the GQA route, 6 = no K/V device stream (bytes and norms from the lane id), 7 = no QK MMAs (operands
+// consumed by f32 adds), 8 = the Q^T tiles of dims [64, DK) loaded once per chunk (the loads deleted, the MMAs kept)
+#ifndef GGML_METAL_PROBE
+#define GGML_METAL_PROBE 0
+#endif
+// GGML_METAL_FORM=<n>: the same hook for REAL (byte-identical) source forms under test: 1 = QK MMA order per 16-dim step =
+// the three accumulators' mk[0] products, then their mk[1] products (the pick issues each accumulator's pair back to back)
+#ifndef GGML_METAL_FORM
+#define GGML_METAL_FORM 0
+#endif
+
 #define N_SIMDWIDTH 32 // assuming SIMD group size is 32
 
 // ref: https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf
@@ -14094,6 +14109,9 @@ void kernel_flash_attn_ext_impl(
             }
 
             char blk_cur = 1;
+#if GGML_METAL_PROBE == 5
+            if constexpr (GQAH != 1) { blk_cur = 2; }
+#endif
 
             // read the mask into shared mem
             if (FC_flash_attn_ext_has_mask) {
@@ -14347,10 +14365,22 @@ void kernel_flash_attn_ext_impl(
 #define TR_PAIR(row, d) (TRM == 1 ? turbo4_pair_at_tg(row, d, slut) : TRM == 2 ? turbo4_pair_at_h(row, d) : TRM == 3 ? turbo4_pair_raw(row, d, sluth) : TRM == 4 ? turbo4_pair_raw_c(row, d) : turbo4_pair_at(row, d))
                 // LD forms: the chunk's 8 bytes per lane first, then the table by byte (TRN arithmetic: TRM 3/4)
                 static_assert(LD == 0 || TRM != 2, "LD forms: the float table (constant or staged, byte-identical) or the TRN arithmetic");
+#if GGML_METAL_PROBE == 6
+#define TR_BYTES(row, d0, b) { FOR_UNROLL (short i = 0; i < 8; ++i) { b[i] = (uchar) (tiisg + (d0) + 3*i); } } // no K stream (probe 6): bytes from the lane and the dim
+#else
 #define TR_BYTES(row, d0, b) { if (LD == 1) { if (FC_flash_attn_ext_t4probe) turbo4p_chunk_bytes_w(row, d0, lc, b); else turbo4_chunk_bytes_w(row, d0, lc, b); } else turbo4_chunk_bytes_s(row, d0, lc, tiisg, b); }
+#endif
 // exp/turbo4-plane probe: the block norm from the row's norm plane (t4p_nrm = plane offset from this head's nibble base)
+#if GGML_METAL_PROBE == 6
+#define TR_NORM(row, d) (1.0f + 0.001f*(d))
+#else
 #define TR_NORM(row, d) (FC_flash_attn_ext_t4probe ? turbo4p_norm_at(row, d, t4p_nrm) : turbo4_norm_at(row, d))
+#endif
+#if GGML_METAL_PROBE == 4
+#define TR_PAIR_B(byte, nrm) (half2((half) (byte)*(half) (nrm), (half) (byte)))
+#else
 #define TR_PAIR_B(byte, nrm) (TRM == 3 ? sluth[byte] : TRM == 4 ? turbo_pairs_4bit_h[byte] : TRM == 1 ? half2(slut[byte]*(nrm)) : half2(turbo_pairs_4bit[byte]*(nrm)))
+#endif
 
                 // TRN: one accumulator per 128-dim block (its own norm), scaled and summed per key tile
                 constexpr short NB = TRM >= 3 ? DK/QK_TURBO : 1;
@@ -14377,8 +14407,13 @@ void kernel_flash_attn_ext_impl(
                 FOR_UNROLL (short tt = 0; tt < 4; ++tt) {
                     q8x8_t mq[2*NQT];
                     FOR_UNROLL (short qt = 0; qt < NQT; ++qt) {
+#if GGML_METAL_PROBE == 1
+                        mq[0*NQT + qt] = make_filled_simdgroup_matrix<q_t, 8>((q_t) (1 + tt));
+                        mq[1*NQT + qt] = make_filled_simdgroup_matrix<q_t, 8>((q_t) (2 + tt));
+#else
                         if (2*tt + 0 < FC_flash_attn_ext_qr) { mq[0*NQT + qt] = mqr[(2*tt + 0)*NQT + qt]; } else { simdgroup_load(mq[0*NQT + qt], sq + (16*tt + 0)*Q + 8*qt, Q); }
                         if (2*tt + 1 < FC_flash_attn_ext_qr) { mq[1*NQT + qt] = mqr[(2*tt + 1)*NQT + qt]; } else { simdgroup_load(mq[1*NQT + qt], sq + (16*tt + 8)*Q + 8*qt, Q); }
+#endif
                     }
                     FOR_UNROLL (short ccc = 0; ccc < NC; ++ccc) {
                         k8x8_t mk[2];
@@ -14389,15 +14424,28 @@ void kernel_flash_attn_ext_impl(
                             ((thread half2 &) mk[0].thread_elements()) = TR_PAIR(pkr[ccc], 16*tt + 0 + lc);
                             ((thread half2 &) mk[1].thread_elements()) = TR_PAIR(pkr[ccc], 16*tt + 8 + lc);
                         }
+#if GGML_METAL_FORM == 1
+                        // form 1: the three accumulators' mk[0] MMAs, then their mk[1] MMAs (per-accumulator order unchanged: bitwise identical)
+                        FOR_UNROLL (short qt = 0; qt < NQT; ++qt) { simdgroup_multiply_accumulate(mqk[ccc*NQT*NB + qt*NB], mk[0], mq[0*NQT + qt], mqk[ccc*NQT*NB + qt*NB]); }
+                        FOR_UNROLL (short qt = 0; qt < NQT; ++qt) { simdgroup_multiply_accumulate(mqk[ccc*NQT*NB + qt*NB], mk[1], mq[1*NQT + qt], mqk[ccc*NQT*NB + qt*NB]); }
+#else
                         FOR_UNROLL (short qt = 0; qt < NQT; ++qt) {
+#if GGML_METAL_PROBE == 7
+                            ((thread float2 &) mqk[ccc*NQT*NB + qt*NB].thread_elements()) += float2((thread half2 &) mk[0].thread_elements()) + float2((thread half2 &) mq[0*NQT + qt].thread_elements()) + float2((thread half2 &) mk[1].thread_elements()) + float2((thread half2 &) mq[1*NQT + qt].thread_elements());
+#else
                             simdgroup_multiply_accumulate(mqk[ccc*NQT*NB + qt*NB], mk[0], mq[0*NQT + qt], mqk[ccc*NQT*NB + qt*NB]);
                             simdgroup_multiply_accumulate(mqk[ccc*NQT*NB + qt*NB], mk[1], mq[1*NQT + qt], mqk[ccc*NQT*NB + qt*NB]);
+#endif
                         }
+#endif
                     }
                 }
                 // dims [64, DK): Q^T from the transposed staging. TRN: one runtime chunk loop per block, so the
                 // block accumulator index is a constant (a dynamic register-array index would spill)
                 constexpr short CPB = TRM >= 3 ? QK_TURBO/64 : DK/64; // chunks per accumulator
+#if GGML_METAL_PROBE == 8
+                q8x8_t mq8[2*NQT];
+#endif
                 FOR_UNROLL (short bi = 0; bi < NB; ++bi) {
                 // the 64-dim chunk loop fully unrolled (every Q^T staging address a constant): -3.9% per decode FA call at
                 // 200K, -2.8% at 8K, bitwise identical in both numerics classes, no spill change (perf/fa-decode-200k.md form 1)
@@ -14409,8 +14457,21 @@ void kernel_flash_attn_ext_impl(
                     FOR_UNROLL (short tt = 0; tt < 4; ++tt) {
                         q8x8_t mq[2*NQT];
                         FOR_UNROLL (short qt = 0; qt < NQT; ++qt) {
+#if GGML_METAL_PROBE == 1
+                            mq[0*NQT + qt] = make_filled_simdgroup_matrix<q_t, 8>((q_t) (1 + tt + ch));
+                            mq[1*NQT + qt] = make_filled_simdgroup_matrix<q_t, 8>((q_t) (2 + tt + ch));
+#elif GGML_METAL_PROBE == 8
+                            // probe 8: the Q^T tiles loaded once per chunk and reused for every 16-dim step (the MMAs stay runtime-valued)
+                            if (ch == 1 && tt == 0) {
+                                simdgroup_load(mq8[0*NQT + qt], sq + (64*ch + 16*tt + 0)*Q + 8*qt, Q);
+                                simdgroup_load(mq8[1*NQT + qt], sq + (64*ch + 16*tt + 8)*Q + 8*qt, Q);
+                            }
+                            mq[0*NQT + qt] = mq8[0*NQT + qt];
+                            mq[1*NQT + qt] = mq8[1*NQT + qt];
+#else
                             simdgroup_load(mq[0*NQT + qt], sq + (64*ch + 16*tt + 0)*Q + 8*qt, Q);
                             simdgroup_load(mq[1*NQT + qt], sq + (64*ch + 16*tt + 8)*Q + 8*qt, Q);
+#endif
                         }
                         FOR_UNROLL (short ccc = 0; ccc < NC; ++ccc) {
                             k8x8_t mk[2];
@@ -14421,10 +14482,19 @@ void kernel_flash_attn_ext_impl(
                                 ((thread half2 &) mk[0].thread_elements()) = TR_PAIR(pkr[ccc], 64*ch + 16*tt + 0 + lc);
                                 ((thread half2 &) mk[1].thread_elements()) = TR_PAIR(pkr[ccc], 64*ch + 16*tt + 8 + lc);
                             }
+#if GGML_METAL_FORM == 1
+                            FOR_UNROLL (short qt = 0; qt < NQT; ++qt) { simdgroup_multiply_accumulate(mqk[ccc*NQT*NB + qt*NB + bi], mk[0], mq[0*NQT + qt], mqk[ccc*NQT*NB + qt*NB + bi]); }
+                            FOR_UNROLL (short qt = 0; qt < NQT; ++qt) { simdgroup_multiply_accumulate(mqk[ccc*NQT*NB + qt*NB + bi], mk[1], mq[1*NQT + qt], mqk[ccc*NQT*NB + qt*NB + bi]); }
+#else
                             FOR_UNROLL (short qt = 0; qt < NQT; ++qt) {
+#if GGML_METAL_PROBE == 7
+                                ((thread float2 &) mqk[ccc*NQT*NB + qt*NB + bi].thread_elements()) += float2((thread half2 &) mk[0].thread_elements()) + float2((thread half2 &) mq[0*NQT + qt].thread_elements()) + float2((thread half2 &) mk[1].thread_elements()) + float2((thread half2 &) mq[1*NQT + qt].thread_elements());
+#else
                                 simdgroup_multiply_accumulate(mqk[ccc*NQT*NB + qt*NB + bi], mk[0], mq[0*NQT + qt], mqk[ccc*NQT*NB + qt*NB + bi]);
                                 simdgroup_multiply_accumulate(mqk[ccc*NQT*NB + qt*NB + bi], mk[1], mq[1*NQT + qt], mqk[ccc*NQT*NB + qt*NB + bi]);
+#endif
                             }
+#endif
                         }
                     }
                 }
@@ -14513,9 +14583,12 @@ void kernel_flash_attn_ext_impl(
                 }
             }
 
+#if GGML_METAL_PROBE != 3
             threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 
             // online softmax
+#if GGML_METAL_PROBE != 2
             FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
                 const short j = jj*NSG + sgitg;
 
@@ -14565,8 +14638,11 @@ void kernel_flash_attn_ext_impl(
                     }
                 }
             }
+#endif // GGML_METAL_PROBE != 2
 
+#if GGML_METAL_PROBE != 3
             threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 
             // O = O + (Q*K^T)*V
             {
@@ -14783,8 +14859,12 @@ void kernel_flash_attn_ext_impl(
                             TR_BYTES(pvr, 8*NO*sgitg, vb);
                             if constexpr (TRM <= 1) { vn = TRV_NORM(pvr, 8*NO*sgitg); }
                         } else if constexpr (VW) {
+#if GGML_METAL_PROBE == 6
+                            FOR_UNROLL (short i = 0; i < 8; ++i) { vb[i] = (uchar) (tiisg + 5*cc + 3*i); } vn = 1.0f + 0.001f*cc; // no V stream (probe 6): bytes from the lane
+#else
                             if (FC_flash_attn_ext_t4probe) turbo4p_chunk_bytes_w4(pvr, 8*NO*sgitg, lc, vb); else turbo4_chunk_bytes_w4(pvr, 8*NO*sgitg, lc, vb);
                             if constexpr (TRM <= 1) { vn = TRV_NORM(pvr, 8*NO*sgitg); }
+#endif
                         }
                         FOR_UNROLL (short ii = 0; ii < NO; ++ii) {
                             v8x8_t mv;
@@ -14875,7 +14955,9 @@ void kernel_flash_attn_ext_impl(
                 }
             }
 
+#if GGML_METAL_PROBE != 3
             threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
         }
 
         // the sink contributes once per row, not once per workgroup

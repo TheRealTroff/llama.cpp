@@ -1019,9 +1019,118 @@ is 7.8 TFLOPS and the mm tiles sit at 97-99% of it (evening section); what remai
 MMA/ALU overlap rule for the simulator; (3) the simulator's misses: iq4_xs -13% (the lookup-table gathers: price them with a gather micro-kernel) and q8_0 -16%
 (its join is the 5120x48 row - rejoin at 17408x5120); the loop-body rule and the activation-load heuristic are the fragile parts; (4) the small-grid under-fill (why four queued threadgroups leave a core at a quarter of
 the counter) is unchanged; (5) the other latency-bound families get the same treatment: a join, the simulator, a ladder to
-check - fa decode first.
+check - ~~fa decode first~~ fa decode DONE 10-31 night (section below: the PV MMA opcode 2868 was unpriced, the tile is at 68% of the
+MMA roof, stream 13% / barriers 7% / softmax 3.5%; open there: the one-per-port chain).
+
+
+## FA decode: the join, the simulator, the ladder (2026-10-31 night, `exp/fa-decode-model`, worktree `llama.cpp-fa-model`)
+
+Owner: "What's up with those FA projections?" / "I think this is very intriguing. Let's do it." The FA family was the one compute
+family the model had never forecast (the static fits were tables for it, residency read ~2.0 on every FA row, item 5 of "What this
+leaves"). This section gives the Turbo4 24-row decode tile (`kernel_flash_attn_ext_qtl4w24_turbo4_dk256_dv256`, ud line, nsg 8
+nwg 20 gqah 6) the skinny treatment: a residency ladder, a chunk-level join, the simulators with threadgroup barriers, a
+deletion ladder scored against them, and one frozen forecast.
+
+**The residency ladder is the host's `GGML_FA_Q24_NSG` knob** (8 or 4 simdgroups per threadgroup; the 24-row tile at 26.2 KB of
+threadgroup memory is one threadgroup per core either way, so nsg 8 = two simdgroups per port, nsg 4 = one). Isolated
+`test-backend-ops perf`, the ud pick env, interleaved reps (`perf/run-fa-nsg-timing.sh`, `fa-model-oct31/nsg-timing-*.txt`):
+
+| kv | nsg 8 us/call | nsg 4 us/call | ratio | per 64-key chunk per threadgroup (4 waves of 20, kv/64/20 chunks each) |
+|---|---|---|---|---|
+| 8448 | 183.4 | 262.1 | 1.43 | 6.9 us / 9.8 (includes the per-threadgroup prologue and epilogue) |
+| 204800 | 3795 | 5458 | 1.44 | **5.93 us / 8.53** |
+
+Halving the simdgroups (each doing twice the work) costs +44%, not +100%: the second simdgroup on a port recovers 60% of the
+chain. The counter's "~2.0 inflight" on every FA row is this one-threadgroup-per-core shape read on the same scale as the
+skinny ladder's 2 sg/core = 0.49.
+
+**The chunk join.** The census join of an FA row has a loop nest (the QK 64-dim loop is unrolled since fa-decode-200k form 1,
+the PV loop runs twice per chunk, the softmax rows once), and `kstep-sim.py` / `nstream-sim.py` took only the hottest block.
+`perf/fa-chunk-join.py` expands one chunk in program order from the per-block executed counts (the chunk count = the count of
+the blocks holding the chunk barriers; a block at k x that count is repeated k times), so the simulators take the whole chunk:
+nsg 8 = 1052 instructions = 189 MMA, 4 barriers (three chunk barriers + the table-staging one), 44 device loads, 193 tile loads,
+19 tile stores; nsg 4 = 2139 instructions, 369 MMA, 83 device loads, 148 register-spill fills (496 B spill).
+`nstream-sim.py --tg N` adds threadgroup barriers (streams in groups of N sync at op 466; `--tg 8` at 2 sg/port = one 8-simdgroup
+threadgroup per core); `--barrier-cost`, `--miss-every`, `--all-miss` are the FA-ladder arms below. Harness:
+`perf/run-fa-profile.sh` (capture / replay / profile / join of the FA perf case per env arm, per-arm translator metallib),
+`perf/run-fa-probe-ladder.sh`, scorer `perf/fa-ladder-score.py`.
+
+**The model was blind to the PV matmul.** The score x V multiply-accumulate (float score tile loaded from threadgroup memory,
+half V pair in registers, float accumulate) compiles to opcode **2868**, which no skinny tile ever emits; the latency table and
+`agx-pipes.py` had it as an FP32 op (0.7 ns of port time, 1.7 ns latency), so 96 of the chunk's 189 MMAs were priced as f32 adds.
+Micro-probes (`mma_pvf32_*` in `perf/agx-latency/kernels.metal`, `fa-model-oct31/mma2868-bench.txt`): 2868 latency 11.7 ns =
+2884, throughput 12.1 ns per MMA = 2884's 11.9, with four tile reloads per 16 MMAs 17.2 (the loads wait in series, ~20 ns each);
+**two interleaved dependent chains run at the rate of one** (`mma_qk_chain2`): the matrix pipe is not pipelined, a dependent pair
+costs what an independent pair costs. A third variant, 2864, appears when both operands are register pairs (probe arm 4's PV);
+all three are now MMA in `latency.json` (`mma_opcodes`), `agx-pipes.py`, `mir-check.py`, `fa-chunk-join.py`. Spill fills
+(`%stack` loads, no addrspace in the MIR) are priced as L1 loads.
+
+**With the MMAs priced, the matrix pipe is the floor**: 189 MMAs/sg/chunk x 2 sg/port x 10.6 ns = 4.0 us per chunk against 5.93
+measured - the decode tile runs at **68% of its MMA roof** (the nsg 4 kernel: 369 x 10.6 = 3.9 us against 8.53, 46%).
+
+**Simulator vs the ladder (the frozen skinny rules + the MMA pricing; nothing fitted to FA):**
+
+| | sim lone sg | sim at the pick's residency | measured per chunk | err |
+|---|---|---|---|---|
+| nsg 8 (2/port, `--tg 8`) | 3.36 us | 5.30 | 5.93 | -11% |
+| nsg 4 (1/port, `--tg 4`) | 8.36 | 9.15 | 8.53 | +7% |
+
+Before the 2868 pricing these read 4.29 (-28%) and 7.14 (-16%). The deletion ladder (the exp/fa-decode-200k hook re-added on
+this branch, arms 1-5 as before plus 6 = no K/V device stream (bytes and norms from the lane id), 7 = no QK MMAs (operands
+consumed by f32 adds), 8 = the Q^T tiles loaded once per chunk; `GGML_METAL_PROBE=<n>`, garbage output; timed clean at 204800
+interleaved with the real kernel, joined at 8448 with a per-arm translator metallib). Ratio = arm / real kernel:
+
+| arm | deletes | body instr | sim ratio (default rules) | sim (every 4th load misses, 300 ns) | measured | note |
+|---|---|---|---|---|---|---|
+| 1 | Q^T tile loads (filled tiles) | 886 | 0.728 | 0.782 | **0.772** | the compiler also folds the 93 QK MMAs of constant tiles: this arm deletes loads AND QK MMAs (the pre-unroll -7.2% of Oct 25 was the loads alone) |
+| 2 | online softmax | 970 | 0.956 | 0.983 | 0.965 | |
+| 3 | the chunk barriers | 1045 | 0.969 | 1.005 | **0.926** | the sim's barrier is a free sync: the real one costs ~7% = ~150 ns each (the drain) |
+| 4 | table lookup | 1054 | 1.014 | 0.981 | 0.967 | its MMAs became 2868/2864 |
+| 5 | mask staging + add | 997 | 0.978 | 0.932 | 0.966 | |
+| 6 | K/V device stream | 857 | 0.978 | **0.872** | **0.871** | the stream costs 13% = 0.77 us per chunk; the skinny rule (one miss per iteration) sees 2% |
+| 7 | QK MMAs (f32 adds consume the operands) | 1446 | 1.384 | 2.203 | 1.121 | a replacement-cost arm; the convert unit rule over-prices its 190 extra converts |
+
+Reading: with the matrix pipe priced and a per-tile miss rule the sim lands the pick's residency within 1% (6.06 vs 5.99 us)
+and the stream arm exactly; what is left is the barrier drain (~150 ns per barrier, three per chunk: `--barrier-cost 150`
+puts arm 3 at 0.923 but lifts the absolute to +5% at 200 ns loads), and the miss rule is a count, not a mechanism: the same
+rule puts the nsg 4 kernel (83 device loads per chunk, one stream per port to hide them) at 14.2 us against 8.53 measured, so
+which loads miss and what hides them at one per port is the open item (next: arms 3 and 6 on the nsg 4 kernel, then a
+per-address rule - the K row is 132 B over two lines, 16 eight-byte loads per lane per chunk, so 1-2 misses per 16, not 4).
+
+**One frozen forecast (owner's rule: before the first GPU run).** The QK loop issues each accumulator's two MMAs (mk[0] then
+mk[1]) back to back; form 1 (`GGML_METAL_FORM=1`) issues the three accumulators' mk[0] products, then their mk[1] products
+(per-accumulator order unchanged, bitwise identical). `perf/fa-qk-reorder-sim.py` permutes the join's MMAs the same way:
+prediction **no gain** (lone chain 3.36 -> 3.51 us, 2/port 5.30 -> 5.67: with the pipe not pipelined a dependent pair costs
+what an independent pair costs, and the reorder only moves work later). **Measured: 3770 vs 3781 us at 204800 (-0.3%, three
+interleaved reps each), no gain - the forecast held.** Form 1 stays a hook on this branch, not a candidate.
+
+**Probe 8 (the Q^T tiles of dims [64, DK) loaded once per chunk, the MMAs kept)**: 3762 vs 3781 us = 0.981 measured, sim 1.019
+(default rules; the body loses 66 tile loads). The Q^T tile loads are not the item any more: the Oct 25 arm's -7.2% was the
+pre-unroll kernel's address arithmetic (form 1 of fa-decode-200k took it), and arm 1's -23% above is the folded QK MMAs.
+
+**The nsg 4 kernel's ladder (one simdgroup per port, 204800, 2 reps each):** real 5470 us, no barriers 5043 (**0.922**: the
+barriers cost ~8% at one per port as at two), no K/V stream 3336 (**0.610**: the stream costs 39% of the chunk = 3.3 us with
+nothing on the port to hide it; at two per port 13%). The no-stream chunk is 5.2 us against a 3.9 us MMA floor (75% of the roof
+with 369 MMAs in one in-order stream), and the simulator's lone chain for this body is 8.4 us cached: the sim is 60% too slow
+on a one-stream body with 148 spill fills and 369 MMAs - the fill pricing (37 ns each, in order) and the strict in-order MMA
+waits are the open items at one per port. At the pick's residency (2/port) the sim is within 1% with the per-tile miss rule.
+
+**What this says about the decode FA tile:** at the pick's shape it is matrix-pipe-bound at 68% of the roof; the three
+non-pipe terms that reach the wall are the K/V stream latency (13%), the three barriers per chunk (7%) and the online softmax
+(3.5%); the Q^T tile loads, the table lookup and the mask round trip are 2-3% each or less. The matrix pipe is not pipelined
+(a dependent pair = an independent pair), so instruction reordering inside QK cannot pay; what can pay is fewer barriers per
+MMA (the two-chunks-per-iteration form 2 of fa-decode-200k was refuted on spill, 48 -> 128 B) or hiding the stream (the K
+bytes for chunk i+1 fetched during chunk i's PV: a software prefetch of 16 eight-byte loads per lane, register cost 16 regs).
+Both are the owner's call; the model now prices either before it is built.
 
 ## Log
+- 2026-10-31 night: FA decode (exp/fa-decode-model): residency ladder = GGML_FA_Q24_NSG 8 vs 4 (1.44x both kv); chunk join
+  (fa-chunk-join.py) + barrier-synced nstream-sim (--tg); the PV MMA opcode 2868 (and 2864) was unpriced -> sim -28% -> -11%
+  at 2/port, +7% at 1/port; bench: 2868 = 2884 in cost, dependent MMA pairs cost nothing extra (pipe not pipelined); the tile at
+  68% of the MMA roof; deletion ladder 8 arms (hook re-added + no-stream, no-QK-MMA, hoisted-Q^T arms): stream 13%, barriers 7%,
+  softmax 3.5%, Q^T loads/table/mask <= 3%; with a per-tile miss rule the sim lands the pick's residency within 1% and the
+  stream arm exactly, barriers under-priced (free sync vs ~150 ns drain); QK reorder forecast 'no gain' held (-0.3%); nsg 4
+  ladder: stream 39%, barriers 8%; open: the one-per-port chain (sim +60% on the no-stream nsg 4 body). Section above.
 
 - 2026-10-31 small hours: ADOPTED on prod (owner Oct 30 night: "I agree with your recommendation ... pull the brakes if something
   breaks"): hazard-interval fix a2d0c7217 both lines, manifest 424ac6dba = GGML_MM_SKINNY_HALFB=1 + GGML_FUSE_SMALL=63 on ud, q4 at

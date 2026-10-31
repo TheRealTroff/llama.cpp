@@ -1493,3 +1493,54 @@ kernel void op_x16_ctl(device const uint * d [[buffer(0)]], device float * o [[b
     device const ushort * ds = (device const ushort *) d; ushort l0 = ds[2*t], l1 = ds[2*t+1], l2 = ds[2*t+2], l3 = ds[2*t+3], l4 = ds[2*t+4], l5 = ds[2*t+5], l6 = ds[2*t+6], l7 = ds[2*t+7]; int y0 = int(d[t+8]), y1 = y0 + 1, y2 = y0 + 2, y3 = y0 + 3, y4 = y0 + 4, y5 = y0 + 5, y6 = y0 + 6, y7 = y0 + 7; const uint c = d[t+9];
     for (uint i = 0; i < n; ++i) { const uint tt = c + i; y0 += int(l0); y1 += int(l1); y2 += int(l2); y3 += int(l3); y4 += int(l4); y5 += int(l5); y6 += int(l6); y7 += int(l7); l0 ^= ushort(tt); l1 ^= ushort(tt); l2 ^= ushort(tt); l3 ^= ushort(tt); l4 ^= ushort(tt); l5 ^= ushort(tt); l6 ^= ushort(tt); l7 ^= ushort(tt); y0 += int(l0); y1 += int(l1); y2 += int(l2); y3 += int(l3); y4 += int(l4); y5 += int(l5); y6 += int(l6); y7 += int(l7); l0 ^= ushort(tt); l1 ^= ushort(tt); l2 ^= ushort(tt); l3 ^= ushort(tt); l4 ^= ushort(tt); l5 ^= ushort(tt); l6 ^= ushort(tt); l7 ^= ushort(tt); y0 += int(l0); y1 += int(l1); y2 += int(l2); y3 += int(l3); y4 += int(l4); y5 += int(l5); y6 += int(l6); y7 += int(l7); l0 ^= ushort(tt); l1 ^= ushort(tt); l2 ^= ushort(tt); l3 ^= ushort(tt); l4 ^= ushort(tt); l5 ^= ushort(tt); l6 ^= ushort(tt); l7 ^= ushort(tt); y0 += int(l0); y1 += int(l1); y2 += int(l2); y3 += int(l3); y4 += int(l4); y5 += int(l5); y6 += int(l6); y7 += int(l7); l0 ^= ushort(tt); l1 ^= ushort(tt); l2 ^= ushort(tt); l3 ^= ushort(tt); l4 ^= ushort(tt); l5 ^= ushort(tt); l6 ^= ushort(tt); l7 ^= ushort(tt); }
     o[t] = float(y0 ^ y1 ^ y2 ^ y3 ^ y4 ^ y5 ^ y6 ^ y7); }
+
+// ---- the FA decode tile's PV-form MMA (opcode 2868, fa decode 2026-10-31): A = a score tile loaded from threadgroup memory
+// (float 8x8 in the decode tile: 8 B per lane, stride 128), B = a register half 8x8 (the dequantized V pair per lane),
+// float accumulate. Throughput form: 4 distinct tiles x 4 accumulators per iteration (16 MMAs); latency form: one chain.
+#define PVLD4(M, P) simdgroup_load(M##0, P, 128, 0, false); simdgroup_load(M##1, P + 8, 128, 0, false); simdgroup_load(M##2, P + 16, 128, 0, false); simdgroup_load(M##3, P + 24, 128, 0, false);
+#define PVMMA4(A, C) simdgroup_multiply_accumulate(C##0, A, b0, C##0); simdgroup_multiply_accumulate(C##1, A, b1, C##1); simdgroup_multiply_accumulate(C##2, A, b2, C##2); simdgroup_multiply_accumulate(C##3, A, b3, C##3);
+kernel void mma_pvf32_regs_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], threadgroup half * sm [[threadgroup(0)]]) {
+    FILL_TG(sm)
+    threadgroup const float * sfc = (threadgroup const float *) sm;
+    simdgroup_float8x8 a0, a1, a2, a3; PVLD4(a, (sfc + 32 * (sg & 7)))
+    simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+4] & 1) * half(1e-3f)), b1 = make_filled_simdgroup_matrix<half, 8>(half(d[t+5] & 1) * half(1e-3f)), b2 = make_filled_simdgroup_matrix<half, 8>(half(d[t+6] & 1) * half(1e-3f)), b3 = make_filled_simdgroup_matrix<half, 8>(half(d[t+7] & 1) * half(1e-3f));
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8>(0.f), c01 = c00, c02 = c00, c03 = c00, c10 = c00, c11 = c00, c12 = c00, c13 = c00, c20 = c00, c21 = c00, c22 = c00, c23 = c00, c30 = c00, c31 = c00, c32 = c00, c33 = c00;
+    for (uint i = 0; i < n; ++i) { PVMMA4(a0, c0) PVMMA4(a1, c1) PVMMA4(a2, c2) PVMMA4(a3, c3) }
+    threadgroup float * sf = (threadgroup float *) sm; threadgroup_barrier(mem_flags::mem_threadgroup); float acc = 0.f;
+    STF4(c0) STF4(c1) STF4(c2) STF4(c3) o[t] = acc; }
+// the same with the tile RELOADED from threadgroup memory every iteration (the decode tile's pattern: 3 P tile loads per 12 MMAs)
+kernel void mma_pvf32_ld_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], threadgroup half * sm [[threadgroup(0)]]) {
+    FILL_TG(sm)
+    threadgroup const float * sfc = (threadgroup const float *) sm;
+    simdgroup_float8x8 a0, a1, a2, a3;
+    simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+4] & 1) * half(1e-3f)), b1 = make_filled_simdgroup_matrix<half, 8>(half(d[t+5] & 1) * half(1e-3f)), b2 = make_filled_simdgroup_matrix<half, 8>(half(d[t+6] & 1) * half(1e-3f)), b3 = make_filled_simdgroup_matrix<half, 8>(half(d[t+7] & 1) * half(1e-3f));
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8>(0.f), c01 = c00, c02 = c00, c03 = c00, c10 = c00, c11 = c00, c12 = c00, c13 = c00, c20 = c00, c21 = c00, c22 = c00, c23 = c00, c30 = c00, c31 = c00, c32 = c00, c33 = c00;
+    for (uint i = 0; i < n; ++i) { PVLD4(a, (sfc + 32 * (i & 7))) PVMMA4(a0, c0) PVMMA4(a1, c1) PVMMA4(a2, c2) PVMMA4(a3, c3) }
+    threadgroup float * sf = (threadgroup float *) sm; threadgroup_barrier(mem_flags::mem_threadgroup); float acc = 0.f;
+    STF4(c0) STF4(c1) STF4(c2) STF4(c3) o[t] = acc; }
+// latency: one dependent chain of the PV-form MMA (A a float tile in registers, B a register half tile)
+kernel void mma_pvf32_chain_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], threadgroup half * sm [[threadgroup(0)]]) {
+    FILL_TG(sm)
+    threadgroup const float * sfc = (threadgroup const float *) sm;
+    simdgroup_float8x8 a0; simdgroup_load(a0, sfc + 32 * (sg & 7), 128, 0, false);
+    simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+4] & 1) * half(1e-3f));
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f);
+    for (uint i = 0; i < n; ++i) { R16(simdgroup_multiply_accumulate(c0, a0, b0, c0);) }
+    threadgroup float * sw = (threadgroup float *) sm; threadgroup_barrier(mem_flags::mem_threadgroup); simdgroup_store(c0, sw + 64 * sg, 8); simdgroup_barrier(mem_flags::mem_threadgroup); o[t] = sw[64 * sg + (tid & 63)]; }
+// the QK-form pair (opcode 2884) as a dependent chain with the same 16-per-iteration shape, for the side-by-side
+kernel void mma_qk_chain_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], threadgroup half * sm [[threadgroup(0)]]) {
+    FILL_TG(sm)
+    simdgroup_half8x8 a0; simdgroup_load(a0, sm + 256 * (sg & 7), 8, 0, false);
+    simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+4] & 1) * half(1e-3f));
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f);
+    for (uint i = 0; i < n; ++i) { R16(simdgroup_multiply_accumulate(c0, a0, b0, c0);) }
+    threadgroup float * sw = (threadgroup float *) sm; threadgroup_barrier(mem_flags::mem_threadgroup); simdgroup_store(c0, sw + 64 * sg, 8); simdgroup_barrier(mem_flags::mem_threadgroup); o[t] = sw[64 * sg + (tid & 63)]; }
+// two interleaved dependent chains (the QK loop's A A B B order vs A B A B): does the second accumulator fill the first's latency?
+kernel void mma_qk_chain2_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], threadgroup half * sm [[threadgroup(0)]]) {
+    FILL_TG(sm)
+    simdgroup_half8x8 a0, a1; simdgroup_load(a0, sm + 256 * (sg & 7), 8, 0, false); simdgroup_load(a1, sm + 64 + 256 * (sg & 7), 8, 0, false);
+    simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+4] & 1) * half(1e-3f));
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f), c1 = make_filled_simdgroup_matrix<float, 8>(1.f);
+    for (uint i = 0; i < n; ++i) { R8(simdgroup_multiply_accumulate(c0, a0, b0, c0); simdgroup_multiply_accumulate(c1, a1, b0, c1);) }
+    threadgroup float * sw = (threadgroup float *) sm; threadgroup_barrier(mem_flags::mem_threadgroup); simdgroup_store(c0, sw + 64 * sg, 8); simdgroup_barrier(mem_flags::mem_threadgroup); float acc = sw[64 * sg + (tid & 63)];
+    simdgroup_store(c1, sw + 64 * sg, 8); simdgroup_barrier(mem_flags::mem_threadgroup); o[t] = acc + sw[64 * sg + (tid & 63)]; }

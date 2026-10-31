@@ -22,12 +22,16 @@
   "14980": 1.0,
   "466": 1.0,
   "2884": 11.7,
-  "860": 11.7
+  "860": 11.7,
+  "2868": 11.7,
+  "2864": 11.7
  },
  "issue_opcodes": {},
  "mma_opcodes": [
   "2884",
-  "860"
+  "860",
+  "2868",
+  "2864"
  ],
  "mma_pipe": 0.0,
  "mma_interval_measured": 11.7,
@@ -91,5 +95,9 @@
    "32": 37.4
   },
   "note": "one threadgroup on one core, 16 B per lane per iteration; the fleet's skinny ceiling 9 KB/us/core (= 180 GB/s over 20 cores) is a chip-wide DRAM share, not the per-core path"
+ },
+ "notes": {
+  "2868": "MMA, the PV form of the FA decode tile (A = an 8x8 tile loaded from threadgroup memory, B = a half2 register operand, float accumulate in place); priced as 2884 (fa decode, 2026-10-31)",
+  "2864": "MMA, a third operand-form variant (the PV MMA of the no-table probe arm: both operands register half2 pairs); priced as 2884 (fa decode, 2026-10-31)"
  }
 }

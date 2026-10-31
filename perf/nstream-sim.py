@@ -35,6 +35,10 @@ ap.add_argument('--table', default=os.path.join(HERE, 'agx-latency', 'latency.js
 ap.add_argument('--mma-fp32', type=float, default=0.0, help='candidate rule: each MMA also occupies its port FP32 pipe for this many ns (the half->float accumulate on the f32 adder)')
 ap.add_argument('--mma-fp32-h', type=float, default=0.0, help='the same for the half-accumulate MMA (op 860)')
 ap.add_argument('--mma-xu', type=float, default=0.0, help='candidate rule: each MMA also occupies the core-wide convert unit for this many ns')
+ap.add_argument('--miss-every', type=int, default=0, help='every Nth device load of a stream pays --loads, the rest hit L1 (the FA decode tile: one new line per key row per 4 dim-step loads)')
+ap.add_argument('--barrier-cost', type=float, default=0.0, help='ns a threadgroup barrier costs beyond the sync (the drain of in-flight MMAs and stores; FA ladder arm 3)')
+ap.add_argument('--all-miss', action='store_true', help='every device load pays --loads (the FA decode tile: each K/V tile load is a new line; default = the skinny rule, first weight load per iteration)')
+ap.add_argument('--tg', type=int, default=0, help='threadgroup barriers: streams in groups of this many consecutive stream ids (ports k%%4, so --tg 8 at 2 sg/port = one 8-simdgroup threadgroup per core) wait at every barrier (op 466) until all of the group arrive (fa decode, 2026-10-31)')
 ap.add_argument('--tgmem-core', action='store_true', help='threadgroup memory as ONE core-wide unit: tile load 0.9 ns, 16-byte store 3.9, 2-byte store 1.2 (tldS/tstA/tstB probes at 16 simdgroups) instead of per-port pipes')
 a = ap.parse_args()
 T = json.load(open(a.table)); LAT_OP = {int(k): v for k, v in T['opcodes'].items()}; MEM = T['memory']
@@ -57,7 +61,8 @@ for i in body:
     P.append(dict(d=d, u=u, sub=sub, pipe=pipe, cost=cost, lat=lat, act=act, op=i['op']))
 def run(N):
     pipe_free = defaultdict(float); port_free = defaultdict(float); xu_free = 0.0; tgm_free = 0.0
-    st = [dict(port=k % a.ports, pc=0, it=0, last=-a.issue + (k * 131.0) % 400, ready={}, tst=[], wload=False, own=defaultdict(float), iter_end=[], w_op=0.0, w_res=0.0, w_own=0.0) for k in range(N * a.ports)]
+    st = [dict(k=k, port=k % a.ports, pc=0, it=0, last=-a.issue + (k * 131.0) % 400, ready={}, tst=[], wload=False, own=defaultdict(float), iter_end=[], w_op=0.0, w_res=0.0, w_own=0.0, w_bar=0.0) for k in range(N * a.ports)]
+    bars = {}   # (group, it, pc) -> {stream k: arrival time}; released when every member has arrived
     busy = Counter(); total = len(st) * a.iters; done = 0
     while done < total:
         best = None
@@ -66,11 +71,22 @@ def run(N):
             p = P[s['pc']]
             t = max(s['last'] + a.issue, max([s['ready'].get(c, 0.0) for c in p['u']] + [0.0]), s['own'][p['sub']])
             if p['sub'] == 'TLD' and s['tst']: t = max(t, max(s['tst']))
+            if a.tg and p['op'] == 466:
+                key = (s['k'] // a.tg, s['it'], s['pc']); arr = bars.setdefault(key, [{}, set()])
+                if s['k'] not in arr[0]: arr[0][s['k']] = t
+                if len(arr[0]) < a.tg: continue   # waiting for the rest of the threadgroup
+                t = max(arr[0].values()) + a.barrier_cost
             if best is None or t < best[0]: best = (t, s)
         t, s = best; p = P[s['pc']]; port = s['port']
+        if a.tg and p['op'] == 466:
+            key = (s['k'] // a.tg, s['it'], s['pc']); arr = bars[key]; s['w_bar'] += t - arr[0][s['k']]; arr[1].add(s['k'])
+            if len(arr[1]) == a.tg: del bars[key]
         lat = p['lat']
         if p['sub'] == 'DLD':
-            if p['act'] or s['wload']: lat = MEM['device_l1']
+            if a.all_miss: lat = stream_lat
+            elif a.miss_every:
+                s['nld'] = s.get('nld', 0) + 1; lat = stream_lat if s['nld'] % a.miss_every == 1 or a.miss_every == 1 else MEM['device_l1']
+            elif p['act'] or s['wload']: lat = MEM['device_l1']
             else: lat = stream_lat; s['wload'] = True
         start = max(t, port_free[port])
         if p['sub'] in XU:
@@ -79,7 +95,7 @@ def run(N):
             start = max(start, tgm_free); tgm_free = start + TGM[p['sub']]; busy['TGMEM(core)'] += TGM[p['sub']]; done_t = start + lat
         elif p['sub'] == 'MMA' and a.mma_queue > 0:
             key = (port, p['pipe']); pipe_start = max(pipe_free[key], start)
-            hold = a.mma_fp32 if p['op'] == 2884 else a.mma_fp32_h
+            hold = a.mma_fp32 if p['op'] in (2884, 2868, 2864) else a.mma_fp32_h
             if hold > 0: pipe_start = max(pipe_start, pipe_free[(port, 'FP32')]); pipe_free[(port, 'FP32')] = pipe_start + hold; busy['FP32'] += hold
             if a.mma_xu > 0: pipe_start = max(pipe_start, xu_free); xu_free = pipe_start + a.mma_xu; busy['XU(core)'] += a.mma_xu
             pipe_free[key] = pipe_start + p['cost']; busy[p['pipe']] += p['cost']
@@ -101,13 +117,13 @@ def run(N):
     for s in st:
         e = s['iter_end']; h = len(e) // 2; per.append((e[-1] - e[h - 1]) / (len(e) - h))
     t_sg = sum(per) / len(per)
-    nit = sum(s['it'] for s in st); waits = {k: sum(s[k] for s in st) / nit for k in ('w_op', 'w_res', 'w_own')}
+    nit = sum(s['it'] for s in st); waits = {k: sum(s[k] for s in st) / nit for k in ('w_op', 'w_res', 'w_own', 'w_bar')}
     span = max(s['iter_end'][-1] for s in st); n_ports = a.ports
     util = {k: (busy[k] / span) / (n_ports if not k.endswith('(core)') else 1) for k in busy}
     return t_sg, util, waits
-print(f"{os.path.basename(a.join)}: {len(P)} instructions per iteration; loads {a.loads}; issue {a.issue}; port slot {a.port_slot}; MMA queue {a.mma_queue}; {a.ports} ports; convert unit {a.xu} ns core-wide")
+print(f"{os.path.basename(a.join)}: {len(P)} instructions per iteration; loads {a.loads}; issue {a.issue}; port slot {a.port_slot}; MMA queue {a.mma_queue}; {a.ports} ports; convert unit {a.xu} ns core-wide" + (f"; threadgroups of {a.tg} streams sync at op 466" if a.tg else ""))
 print(f"{'sg/port':>7s} {'sgs/core':>8s} {'ns per sg-iter':>14s} {'iter/us/core':>12s}   busy share (per-port pipes averaged; XU = the core's convert/bfe unit)")
 for N in [int(x) for x in a.sgs.split(',')]:
     t_sg, util, w = run(N)
     print(f"{N:7d} {N * a.ports:8d} {t_sg:14.0f} {N * a.ports / t_sg * 1e3:12.1f}   " + ' '.join(f"{k} {v:4.2f}" for k, v in sorted(util.items(), key=lambda x: -x[1]) if v > 0.02)
-          + f"   | per sg-iter: operand wait {w['w_op']:.0f} ns, own-unit wait {w['w_own']:.0f}, blocked by port/pipe {w['w_res']:.0f}, issuing {len(P) * a.issue:.0f}")
+          + f"   | per sg-iter: operand wait {w['w_op']:.0f} ns, own-unit wait {w['w_own']:.0f}, blocked by port/pipe {w['w_res']:.0f}, at barriers {w['w_bar']:.0f}, issuing {len(P) * a.issue:.0f}")

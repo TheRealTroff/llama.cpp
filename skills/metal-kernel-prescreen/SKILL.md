@@ -626,3 +626,13 @@ in their inputs; consume whole values; read the histogram.
   the immediate bfe 17165 is ~0.9 ns (2.33 is the register-offset form 17166) and 13555 is one issue slot + ~25 ns latency (its MIR
   text is `(invariant load ... addrspace 2)` - regexes wanting `(load` miss it). The simulator's MMA rule (nstream-sim --mma-fp32 8
   --mma-fp32-h 6: the MMA holds the FP32 pipe for most of its 10.6 ns) brought the six skinny ladders within 7% mean.
+- 2026-10-31 night (FA decode, perf/kernel-perf-model.md "FA decode"): **a new kernel family can emit MMA opcodes the pipe map has never
+  seen** - the FA tile's PV multiply (float score tile x half register pair) is opcode 2868, a register-pair form is 2864; both were
+  priced as f32 adds and the simulator was 28% short. Before trusting a simulator number on a new family, count the MMAs the
+  source has against the MMAs the join counts (fa-chunk-join.py prints both; mir-check.py's MMA class now holds 2884/860/2868/2864)
+  - a shortfall is an unpriced opcode, not a hardware finding. A kernel with inner loops needs the whole outer iteration in the
+  simulator (perf/fa-chunk-join.py expands one chunk from the per-block executed counts; the hot-block rule took one inner loop) and
+  a kernel with threadgroup barriers needs them synced (nstream-sim --tg N). Deletion arms that fill a matrix with a CONSTANT let
+  the compiler fold the MMAs that consume it (the FA arm 1 lost 93 QK MMAs with its tile loads): keep deleted operands
+  runtime-valued (probe 8: the tiles loaded once and reused). The matrix pipe is not pipelined (a dependent MMA pair costs what an
+  independent pair costs: mma_qk_chain2 probe), so reordering MMAs inside a chain cannot pay - forecast 'no gain', measured -0.3%.
