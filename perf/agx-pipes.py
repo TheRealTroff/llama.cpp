@@ -23,13 +23,13 @@ PIPE_CLS = {'FP32': 'FP32', 'FP16': 'FP16', 'INT32': 'INT', 'INT16': 'INT', 'OAL
 # port-time cost per instruction, ns. ALU classes one clock (int add/and/select 0.72); standalone shift ~1.3 (inferred, the compiler usually
 # folds it into the consumer); int<->float/half converts 2.5; bitfield extract 2.33 (register-offset form; the immediate form measured
 # ~1.4 inside the int class - kept at 2.33 until probed alone); MMA 10.6; tile load 2.6; 2-byte tg store 2.8; 16-byte 5.0; device load one slot
-COST = {'FP32': 0.667, 'FP16': 0.667, 'INT': 0.72, 'SHF': 1.3, 'CVT': 2.5, 'BFE': 2.33, 'BFEI': 0.9, 'CLD': 0.667, 'MMA': 10.6, 'TLD': 2.6, 'TST2': 2.8, 'TST16': 5.0, 'DLD': 0.667, 'DST': 0.667, 'NONE': 0.0}
-MERGE = {'MMA': 'FP16', 'TST2': 'TST', 'TST16': 'TST', 'CVT': 'INT', 'BFE': 'INT', 'BFEI': 'INT', 'SHF': 'INT', 'CLD': 'DLD'}   # sub-pipe -> the shared pipe resource
+COST = {'FP32': 0.667, 'FP16': 0.667, 'INT': 0.72, 'SHF': 1.3, 'CVT': 2.5, 'BFE': 2.33, 'BFEI': 0.9, 'CLD': 0.667, 'MMA': 10.6, 'TLD': 2.6, 'TST2': 2.8, 'TST16': 5.0, 'DLD': 0.667, 'DST': 0.667, 'SPL_LD': 3.0, 'SPL_ST': 3.0, 'NONE': 0.0}
+MERGE = {'SPL_LD': 'SPL', 'SPL_ST': 'SPL', 'MMA': 'FP16', 'TST2': 'TST', 'TST16': 'TST', 'CVT': 'INT', 'BFE': 'INT', 'BFEI': 'INT', 'SHF': 'INT', 'CLD': 'DLD'}   # sub-pipe -> the shared pipe resource
 def classify(i):
     """-> (subpipe, pipe, port cost ns) for one join instruction {'op', 'text'}."""
     m = MEMRE.search(i['text'])
-    if not m and '%stack' in i['text']:   # register spill traffic (the NSG 4 FA tile: 148 fills per chunk) - priced as device L1 loads / stores
-        p = 'DLD' if '(load' in i['text'] else 'DST'
+    if not m and '%stack' in i['text']:   # register spill traffic (the nsg 4 FA tile: 148 fills per chunk): spill probes (spill160_u1 etc.,
+        p = 'SPL_LD' if '(load' in i['text'] else 'SPL_ST'   # fa-model-oct31/spill-bench.txt) price a fill + store pair at ~8.5 ns of one simdgroup's time, 6.0 per port at two
         return p, MERGE.get(p, p), COST[p]
     if m:
         kind, space = m.group(1), m.group(2)

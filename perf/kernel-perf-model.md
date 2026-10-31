@@ -1123,6 +1123,28 @@ MMA (the two-chunks-per-iteration form 2 of fa-decode-200k was refuted on spill,
 bytes for chunk i+1 fetched during chunk i's PV: a software prefetch of 16 eight-byte loads per lane, register cost 16 regs).
 Both are the owner's call; the model now prices either before it is built.
 
+**The two checks (owner: "60% is a lot" / "Do the checks").** (1) The no-stream arm captured and joined ON the nsg 4 kernel
+(`nsg4-probe6`): its body is 1460 instructions with **269** MMAs, not the real kernel's 369 - the lane-id K/V bytes let the
+compiler fold a hundred of them, so the "sim 8.4 vs measured 5.2" compared the real body against an arm that had lost a
+quarter of its matmul (a probe-body mismatch: the deletion priced the deletion, again). On the arm's own body the frozen
+table puts one simdgroup per port at **5.28 us against 5.21 measured (+1.4%)**. (2) Spill pricing from a real spill
+(`spill160_u1` / `spill112_u1` / `spill64_u1` in kernels.metal: N live accumulators, N fills + N stores per iteration at 160
+and 112, none at 64, the FA tile's fill opcode 14982; `fa-model-oct31/spill-bench.txt`): **a fill + store pair costs ~8.5 ns
+of the simdgroup's time** (1471 ns per 160 pairs, 1034 per 112), the same at one simdgroup per port, 6.0 ns per pair per
+port at two (the unit saturates) - a throughput cost, not a 37 ns exposed latency; a runtime-indexed thread array does not
+price it (the compiler emits register indexing, opcode 12946, no stack traffic). Priced into `agx-pipes.py` (SPL_LD /
+SPL_ST, 3.0 ns of port time each, fill latency 8.5) and `kstep-sim.py`. The measured per-site stalls of the nsg 4 capture,
+normalized per chunk, agree: a fill's consumer stalls ~0; a dependent MMA one slot behind its producer stalls 2 ns (the pipe
+occupancy IS the latency - no double count); a tile-load consumer two slots behind stalls ~20 ns (the table's 37 is the
+scalar chase: a `simdgroup_load` tile lands in ~22); a device-load consumer at the pick 35-60 ns (hits, not the 300 ns chase).
+
+With the spill pricing and the frozen table the real kernels read: nsg 4 at one per port 8.19 us vs 8.53 (-4%, default load
+rule), nsg 8 at two per port 5.30 vs 5.93 (-11%); with the per-tile miss rule (every 4th device load at 300 ns) and the
+22 ns tile-load latency, **8.84 (+3.6%) and 6.18 (+4.1%)** - one rule set, both residencies within 4%, and the no-stream
+body within 1.4% with no miss rule needed (it has 14 device loads). What remains a count rather than a mechanism is the miss
+rule itself; what the table should carry is the 22 ns tile-load latency (left at 37 in `latency.json` until a tile-load
+micro-probe measures it alone - the arm's own body prefers 37: 5.28 vs 4.72 at 22).
+
 ## Log
 - 2026-10-31 night: FA decode (exp/fa-decode-model): residency ladder = GGML_FA_Q24_NSG 8 vs 4 (1.44x both kv); chunk join
   (fa-chunk-join.py) + barrier-synced nstream-sim (--tg); the PV MMA opcode 2868 (and 2864) was unpriced -> sim -28% -> -11%
@@ -1130,7 +1152,9 @@ Both are the owner's call; the model now prices either before it is built.
   68% of the MMA roof; deletion ladder 8 arms (hook re-added + no-stream, no-QK-MMA, hoisted-Q^T arms): stream 13%, barriers 7%,
   softmax 3.5%, Q^T loads/table/mask <= 3%; with a per-tile miss rule the sim lands the pick's residency within 1% and the
   stream arm exactly, barriers under-priced (free sync vs ~150 ns drain); QK reorder forecast 'no gain' held (-0.3%); nsg 4
-  ladder: stream 39%, barriers 8%; open: the one-per-port chain (sim +60% on the no-stream nsg 4 body). Section above.
+  ladder: stream 39%, barriers 8%; the '+60% on the no-stream nsg 4 body' was a probe-body mismatch (the arm lost 100 MMAs to
+  folding): on its own body +1.4%; spill fill + store pair priced at 8.5 ns (spill probes); one rule set within 4% at both
+  residencies; open: the miss rule is a count, tile-load latency ~22 ns not yet in the table. Section above.
 
 - 2026-10-31 small hours: ADOPTED on prod (owner Oct 30 night: "I agree with your recommendation ... pull the brakes if something
   breaks"): hazard-interval fix a2d0c7217 both lines, manifest 424ac6dba = GGML_MM_SKINNY_HALFB=1 + GGML_FUSE_SMALL=63 on ud, q4 at

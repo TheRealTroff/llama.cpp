@@ -42,7 +42,7 @@ ap.add_argument('--tg', type=int, default=0, help='threadgroup barriers: streams
 ap.add_argument('--tgmem-core', action='store_true', help='threadgroup memory as ONE core-wide unit: tile load 0.9 ns, 16-byte store 3.9, 2-byte store 1.2 (tldS/tstA/tstB probes at 16 simdgroups) instead of per-port pipes')
 a = ap.parse_args()
 T = json.load(open(a.table)); LAT_OP = {int(k): v for k, v in T['opcodes'].items()}; MEM = T['memory']
-DEFAULT_LAT = {'FP32': 1.7, 'FP16': 1.6, 'INT': 1.8, 'CVT': 2.5, 'BFE': 2.0, 'SHF': 2.0, 'MMA': 11.7, 'BFEI': 2.0, 'CLD': 25.0, 'TLD': MEM['tg_load'], 'TST2': MEM['tg_store_to_load'] - MEM['tg_load'], 'TST16': MEM['tg_store_to_load'] - MEM['tg_load'], 'DST': 1.0, 'DLD': MEM['device_l1'], 'NONE': 1.0}
+DEFAULT_LAT = {'FP32': 1.7, 'FP16': 1.6, 'INT': 1.8, 'CVT': 2.5, 'BFE': 2.0, 'SHF': 2.0, 'MMA': 11.7, 'BFEI': 2.0, 'CLD': 25.0, 'TLD': MEM['tg_load'], 'TST2': MEM['tg_store_to_load'] - MEM['tg_load'], 'TST16': MEM['tg_store_to_load'] - MEM['tg_load'], 'DST': 1.0, 'DLD': MEM['device_l1'], 'SPL_LD': 8.5, 'SPL_ST': 1.0, 'NONE': 1.0}
 OWN = {'TST2': 3.3, 'TST16': 11.7, 'CVT': 1.4, 'BFE': 1.3, 'MMA': 11.7 if a.mma_queue == 0 else 0.0}   # one simdgroup's own spacing per kind
 XU = {'CVT', 'BFE'}   # the core-wide unit
 TGM = {'TLD': 0.9, 'TST16': 3.9, 'TST2': 1.2}   # core-wide threadgroup-memory costs when --tgmem-core
@@ -55,7 +55,7 @@ for i in body:
     for r in regs(lhs): d |= comps(r)
     for r in regs(rhs): u |= comps(r)
     sub, pipe, cost = pipes.classify(i)
-    lat = LAT_OP.get(i['op'], DEFAULT_LAT.get(sub, 2.0)) if sub not in ('DLD', 'CLD', 'TLD', 'TST2', 'TST16') else DEFAULT_LAT[sub]
+    lat = LAT_OP.get(i['op'], DEFAULT_LAT.get(sub, 2.0)) if sub not in ('DLD', 'CLD', 'TLD', 'TST2', 'TST16', 'SPL_LD', 'SPL_ST') else DEFAULT_LAT[sub]
     base = regs(rhs) if sub == 'DLD' else None
     act = sub == 'DLD' and '<4 x s32>' in t and base and len(base) == 1 and '_' in REG.search(rhs).group(1)
     P.append(dict(d=d, u=u, sub=sub, pipe=pipe, cost=cost, lat=lat, act=act, op=i['op']))

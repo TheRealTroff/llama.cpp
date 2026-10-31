@@ -1544,3 +1544,40 @@ kernel void mma_qk_chain2_u16(device const uint * d [[buffer(0)]], device float 
     for (uint i = 0; i < n; ++i) { R8(simdgroup_multiply_accumulate(c0, a0, b0, c0); simdgroup_multiply_accumulate(c1, a1, b0, c1);) }
     threadgroup float * sw = (threadgroup float *) sm; threadgroup_barrier(mem_flags::mem_threadgroup); simdgroup_store(c0, sw + 64 * sg, 8); simdgroup_barrier(mem_flags::mem_threadgroup); float acc = sw[64 * sg + (tid & 63)];
     simdgroup_store(c1, sw + 64 * sg, 8); simdgroup_barrier(mem_flags::mem_threadgroup); o[t] = acc + sw[64 * sg + (tid & 63)]; }
+
+// ---- register-spill pricing (fa decode 2026-10-31, owner: "60% is a lot"): the nsg 4 FA tile's chunk carries 148 stack fills,
+// priced by assumption as 37 ns L1 loads. A thread-private array indexed at runtime lives on the stack (MIR: loads/stores
+// `from %stack`), so these chains price a fill directly: dependent fill latency, store->fill round trip, fill throughput, and
+// a real spill (160 live accumulators against a 64-accumulator control).
+#define STK_FILL float arr[64]; for (uint k = 0; k < 64; ++k) arr[k] = as_type<float>(d[(t + k) & 1023]) * 1e-30f;
+kernel void stack_ld_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+    // dependent stack loads: the next index comes from the loaded value (fma + and + load per step)
+    STK_FILL float x = as_type<float>(d[t]) * 1e-30f, a = 1.0f + as_type<float>(d[t+2]) * 1e-30f;
+    LOOP(R16(x = fma(x, a, arr[as_type<uint>(x) & 63]);)) o[t] = x; }
+kernel void tgf_ld_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], threadgroup float * sm [[threadgroup(0)]]) {
+    // the same chain through threadgroup memory (the control: tg load latency measured 37 ns)
+    for (uint k = 0; k < 64; ++k) sm[t * 64 + k] = as_type<float>(d[(t + k) & 1023]) * 1e-30f;
+    float x = as_type<float>(d[t]) * 1e-30f, a = 1.0f + as_type<float>(d[t+2]) * 1e-30f;
+    LOOP(R16(x = fma(x, a, sm[t * 64 + (as_type<uint>(x) & 63)]);)) o[t] = x; }
+kernel void stack_rt_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+    // stack store -> dependent stack load round trip (a spill followed by its fill)
+    STK_FILL float x = as_type<float>(d[t]) * 1e-30f, a = 1.0f + as_type<float>(d[t+2]) * 1e-30f; uint j = t & 63;
+    LOOP(R16(arr[j] = x; j = (j + (as_type<uint>(x) >> 31) + 1) & 63; x = fma(arr[(j + 63) & 63], a, 1e-30f);)) o[t] = x; }
+kernel void stack_ld_indep4_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+    // four independent stack-load chains: the fill throughput of one simdgroup
+    STK_FILL float x0 = as_type<float>(d[t]) * 1e-30f, x1 = x0 + 1e-30f, x2 = x0 + 2e-30f, x3 = x0 + 3e-30f, a = 1.0f + as_type<float>(d[t+2]) * 1e-30f;
+    LOOP(x0 = fma(x0, a, arr[as_type<uint>(x0) & 63]); x1 = fma(x1, a, arr[as_type<uint>(x1) & 63]); x2 = fma(x2, a, arr[as_type<uint>(x2) & 63]); x3 = fma(x3, a, arr[as_type<uint>(x3) & 63]);
+         x0 = fma(x0, a, arr[as_type<uint>(x0) & 63]); x1 = fma(x1, a, arr[as_type<uint>(x1) & 63]); x2 = fma(x2, a, arr[as_type<uint>(x2) & 63]); x3 = fma(x3, a, arr[as_type<uint>(x3) & 63]);
+         x0 = fma(x0, a, arr[as_type<uint>(x0) & 63]); x1 = fma(x1, a, arr[as_type<uint>(x1) & 63]); x2 = fma(x2, a, arr[as_type<uint>(x2) & 63]); x3 = fma(x3, a, arr[as_type<uint>(x3) & 63]);
+         x0 = fma(x0, a, arr[as_type<uint>(x0) & 63]); x1 = fma(x1, a, arr[as_type<uint>(x1) & 63]); x2 = fma(x2, a, arr[as_type<uint>(x2) & 63]); x3 = fma(x3, a, arr[as_type<uint>(x3) & 63]);)
+    o[t] = x0 + x1 + x2 + x3; }
+// a real spill: N live accumulators, every one updated per iteration (independent chains); 160 must spill, 64 fits
+#define ACC_DECL(N) float acc[N]; for (uint k = 0; k < N; ++k) acc[k] = as_type<float>(d[(t + k) & 1023]) * 1e-30f;
+#define ACC_STEP(N) _Pragma("clang loop unroll(full)") for (uint k = 0; k < N; ++k) acc[k] = fma(acc[k], a, b);
+#define ACC_OUT(N) float s = 0.f; for (uint k = 0; k < N; ++k) s += acc[k]; o[t] = s;
+kernel void spill160_u1(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+    float a = 1.0f + as_type<float>(d[t+2]) * 1e-30f, b = as_type<float>(d[t+1]) * 1e-30f; ACC_DECL(160) LOOP(ACC_STEP(160)) ACC_OUT(160) }
+kernel void spill64_u1(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+    float a = 1.0f + as_type<float>(d[t+2]) * 1e-30f, b = as_type<float>(d[t+1]) * 1e-30f; ACC_DECL(64) LOOP(ACC_STEP(64)) ACC_OUT(64) }
+kernel void spill112_u1(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+    float a = 1.0f + as_type<float>(d[t+2]) * 1e-30f, b = as_type<float>(d[t+1]) * 1e-30f; ACC_DECL(112) LOOP(ACC_STEP(112)) ACC_OUT(112) }
