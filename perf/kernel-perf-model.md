@@ -1514,7 +1514,30 @@ within 4% while mispricing the no-MMA (hw -19.5%, sim -5%) and no-A-store (hw -6
 case; (ii) one stream per port: barriers and tile-load exposure at a single stream (pointer-chase L); (iii) the store-ring joins need
 `mir2join --block` (small loops lose the largest-block pick to the prologue) before the store path can be scored on its own probes.
 
+**The q4_0 skinny bit-trick dequant: built, measured, not adopted - the convert/extract unit is busy, not critical (2026-11-02 small hours,
+owner: "q4_0 skinny sounds great!"; `GGML_METAL_FORM=2` on `kernel_mul_mm_skinny_q4_0_soa_f32`, results `q4bit-ladder.txt`).** The lever the
+unit inventory suggested: the tile's 32 int->half converts and 24 immediate extracts per k-step ride the core-wide unit the simulator had as the
+busiest (64%); forecast -14% at the ceiling with the unit freed. Built as a nibble-in-mantissa form (0x6400 | n = 1024 + n, exact; (h - 1032) =
+n - 8, (h - 1152) = 16 (n - 8) for the bits-4-7 nibbles with d/16; one half product = the same single rounding as the current form, so the values
+are bit-identical by construction; nibble pairs (j, j+4) share one half2 through 0x000F000F / 0x00F000F0, one `>> 8` per pack word).
+Translator-checked with the runtime's function constants (`--cv 702=1 --cv 708=2 --cv 713=0 --cv 714=0`): the dequant block 161 -> 130
+instructions, converts 32 -> 0, extracts 24 -> 4. **Measured: -2% at the ceiling (311.6/313.9 -> 304.8/308.5 us), flat at pad 4096, +3.5% slower
+at the lone pad.** The first ladder edited `kernel_mul_mm_skinny_q4_0_f32`, which this shape does not run (the SoA type routes to the `_soa_`
+kernel): check the pipeline name before timing a form.
+
+What it teaches, and it is the hygiene lesson a third time: on the real k-steps (whole-loop joins, dequant block + MMA block) the simulator says
+FORM 0 877 (hw 887), FORM 2 783 (hw 869); with the unit at two per clock both forms come out 780-782. In the simulator the unit is the 12% that
+separates the forms; on the hardware it is ~2%. Both forms sit at ~870-890 where the MMA + FP32 + store composition gives 781: **the
+convert/extract unit is busy but not critical in this tile, and the FORM 0 'match' was an over-critical unit covering the same ~11% body term
+that q3_K is missing.** The unit's rate and membership stand (rings); its criticality in a mixed in-order body does not follow from its busy share.
+The lone-pad loss is the new form's longer chain (half2 shuffles, the shared shift) where one stream per port is latency-bound. Kept in the source
+as FORM 2 for the record; not adopted. Next for the body: the profiler on FORM 0 vs FORM 2 at the ceiling (where do the stalls move when 52
+core-wide ops leave and the time does not), and the skeleton ladder's no-MMA / no-A-store arms.
+
 ## Log
+- 2026-11-02 small hours: q4_0 SoA skinny bit-trick dequant (GGML_METAL_FORM=2): converts 32 -> 0, extracts 24 -> 4, k-step 161 -> 130 instr,
+  measured -2% at the ceiling, +3.5% at the lone pad, forecast -14%: the convert/extract unit is busy, not critical; the sim's FORM 0 match was
+  cancellation over the same ~11% body term as q3_K. Not adopted; profiler FORM 0 vs 2 is the next body probe. Section above.
 - 2026-11-02 small hours: no unknown units (exp/fa-decode-model): rings classify every op - per-port issue 1/clock for all classes; the core-wide
   convert/extract unit carries CVT + 17165 + 17168 + 17195 and shares most of itself with tile-load requests; a core-wide load LINE path (2.2 lines/ns,
   device + tile loads, lines not bytes); stores = per-port pipe 2.6 ns + core-wide store line path 3.1 lines/ns (strided lanes = many lines); same-address

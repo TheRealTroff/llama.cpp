@@ -46,7 +46,8 @@ using namespace metal;
 #else
 #define TR_IC(ic) (ic)
 #endif
-// GGML_METAL_FORM=<n>: the same hook for REAL (byte-identical) source forms under test: 1 = QK MMA order per 16-dim step =
+// GGML_METAL_FORM=<n>: the same hook for REAL (byte-identical) source forms under test: 2 = the q4_0 SoA skinny tile's dequant by bit trick (no converts,
+// no bit-field extracts: the core-wide convert/extract unit is the tile's busiest, perf/kernel-perf-model.md 2026-11-02); 1 = QK MMA order per 16-dim step =
 // the three accumulators' mk[0] products, then their mk[1] products (the pick issues each accumulator's pair back to back)
 #ifndef GGML_METAL_FORM
 #define GGML_METAL_FORM 0
@@ -20145,6 +20146,31 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_f32(
             ta0[0][0] = dh;
         } else {
         const uint4 shifts = uint4(0, 4, 8, 12);
+#if GGML_METAL_FORM == 2
+        // bit-trick dequant (2026-11-02, perf/kernel-perf-model.md "No unknown units"): no int->half converts and no bit-field extracts, both of
+        // which run on the core-wide convert/extract unit (the tile's busiest). A nibble n in the mantissa bits of 1024.0h (0x6400) is the half
+        // 1024 + n (bits 0-3) or 1024 + 16 n (bits 4-7), exact; (h - 1032) = n - 8 and (h - 1152) = 16 (n - 8) are exact; the one rounding is the
+        // half product, as in the form below - bit-identical values. Nibble pairs (j, j+4) of a pack word share one half2 through the masks
+        // 0x000F000F / 0x00F000F0; nibbles 2,3,6,7 take the word shifted right by 8 once.
+        {
+            const half2 d2  = half2(dh, dh);
+            const half2 d16 = d2 * half2(0.0625h, 0.0625h);
+            const half2 c0  = half2(1032.0h, 1032.0h);
+            const half2 c1  = half2(1152.0h, 1152.0h);
+#define SKQ4_BITS(q, lo, hi) { \
+            const uint r = (q) >> 8; \
+            const half2 e04 = (as_type<half2>(0x64006400u | ((q) & 0x000F000Fu)) - c0) * d2;  \
+            const half2 e15 = (as_type<half2>(0x64006400u | ((q) & 0x00F000F0u)) - c1) * d16; \
+            const half2 e26 = (as_type<half2>(0x64006400u | (r   & 0x000F000Fu)) - c0) * d2;  \
+            const half2 e37 = (as_type<half2>(0x64006400u | (r   & 0x00F000F0u)) - c1) * d16; \
+            lo = half4(e04.x, e15.x, e26.x, e37.x); hi = half4(e04.y, e15.y, e26.y, e37.y); }
+            SKQ4_BITS(q0, ta0[0], ta0[1]);
+            SKQ4_BITS(q1, ta0[2], ta0[3]);
+            SKQ4_BITS(q2, ta1[0], ta1[1]);
+            SKQ4_BITS(q3, ta1[2], ta1[3]);
+#undef SKQ4_BITS
+        }
+#else
         ta0[0] = (half4((uint4(q0)       >> shifts) & 0x0Fu) - 8.h)*dh;
         ta0[1] = (half4((uint4(q0 >> 16) >> shifts) & 0x0Fu) - 8.h)*dh;
         ta0[2] = (half4((uint4(q1)       >> shifts) & 0x0Fu) - 8.h)*dh;
@@ -20153,6 +20179,7 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_f32(
         ta1[1] = (half4((uint4(q2 >> 16) >> shifts) & 0x0Fu) - 8.h)*dh;
         ta1[2] = (half4((uint4(q3)       >> shifts) & 0x0Fu) - 8.h)*dh;
         ta1[3] = (half4((uint4(q3 >> 16) >> shifts) & 0x0Fu) - 8.h)*dh;
+#endif
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);

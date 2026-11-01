@@ -725,3 +725,11 @@ in their inputs; consume whole values; read the histogram.
 - **Every opcode in a body gets a class before the body is scored**: 17168 (bfe from a 16-bit source) and 17195 (16-bit shift) were 'INT per port' in
   the table and are core-wide; a ring with the exact MIR operand shape (half-register source: `as_type<ushort2>(x)[0]`) is how an opcode gets its probe.
 - **Score the real kernel with its barriers** (`--tg N`): the skinny scorer ran barrier-free for a week; at three per port the two barriers are 5% of the k-step.
+- **Check the pipeline name before timing a form**: `type_a=q4_0_soa` at width 8 runs `kernel_mul_mm_skinny_q4_0_soa_f32`, not
+  `kernel_mul_mm_skinny_q4_0_f32`; the first ladder of the bit-trick form timed an untouched kernel (flat, void). test-backend-ops `test` prints
+  the pipeline per case; `perf` may not.
+- **Translate the real kernel with its runtime function constants** (`agx-nt-opt.py mir ... --cv 702=1 --cv 708=2 --cv 713=0 --cv 714=0` for the
+  skinny tiles: ne12, bsplit, probe, regpad; base FC_MUL_MM = 700) and build the whole-loop join by marking every loop block executed
+  (mir2join marks one; the skinny loop is a dequant block plus an MMA block). Compare opcode counts between forms over the whole kernel.
+- **A unit's busy share is not its criticality.** Freeing 52 of a k-step's core-wide ops moved the time 2% where the simulator said 12-14%.
+  Before building a form on a unit-share argument, price it with a deletion that only touches that unit, or accept the build as that probe.
