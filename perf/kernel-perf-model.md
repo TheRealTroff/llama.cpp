@@ -1300,7 +1300,112 @@ iteration (`line model: 9.0 line-opening loads of 44`) so a rule change shows it
 
 
 
+**The one-per-port residual taken apart (2026-11-01 evening, owner: "What can we learn from improved hygiene? ... Let's do it";
+`exp/fa-decode-model`, worktree `llama.cpp-fa-decode-model`; probes `tll_* tlm_* mmx2_* ulf_* rlf_* stf_* stfc_*` in
+`perf/agx-latency/kernels.metal`, results `fa-model-oct31/{tll,tlm,mmx,ulf}-probe.txt`, the arm `GGML_METAL_PROBE_RES=1`,
+scorers `perf/probe-rule-score.py` and `perf/skinny-rule-score.py`, sim knobs `--mma-issue --mma-port-hold --store-fwd --tld-lat
+--mma-lat --mma-pipe --no-tst-wait --top-waits`).** The question was which mechanism lets one stream per port hide what the in-order
+simulator exposes; the answer came in four measured pieces and one that the profile has to settle.
+
+*1. The stream's cost with the body intact.* A new composable arm, `GGML_METAL_PROBE_RES=1`, wraps the K and V row index to a
+128-key window (`ic & 127`, 34 KB per KV head, L2-resident) and keeps every instruction (one AND per chunk). Measured at 204800,
+interleaved with the real kernel: **the stream costs 5.5% at 2/port (330 ns per chunk) and 12.9% at 1/port (1100 ns)** - 7.5 and
+13 ns per device load, not 300 per line-opening load. Every forecast missed: the sim's cached body is 6% too FAST at 2/port (5297
+vs 5660) and 10% too SLOW at 1/port (8164 vs 7430), and its stream terms were 2.3x (line model) / 2.4x (unit rule) too big at 2/port.
+**The pick's "within 1%" was two errors cancelling.** The deletion ladder re-run with the stream resident (`res-arm*`): at 1/port
+the chunk barriers cost 0% (1.009; with the stream they cost 8%: the barrier's price is arrival skew from the stream, not the
+barrier), the softmax deletion is 4% SLOWER (a compiler side effect, the arm prices the deletion plus the rebuild), the table
+lookup 7%, the Q^T loads with the folded QK MMAs 29%; at 2/port barriers 3.5%, softmax 3.7%, table 2%, Q^T+QK 26%. nsg 8 forecast
+(cached rule) scored: arm 1 0.718 vs 0.735, arm 5 0.976 vs 0.982 right; arm 2 0.934 vs 0.963, arm 3 0.947 vs 0.965 over-credited;
+arm 4 1.003 vs 0.979 (the table lookup is not free); arm 7 1.245 vs 1.114 (converts over-priced at 2/port).
+
+*2. What one simdgroup does with a tile load (probes at 1 sg, 1/port, 2/port; the compiler's placement checked in the MIR first).*
+- `tll_alu` (load, N fp32 fillers, add): 60.5 / 61.1 / 51.6 / 67.8 / 88.1 ns at N = 0/16/32/64/96 = max(L, N x 0.65) + c: the
+  fillers hide under the load until ~N 32, **L(tile load -> any consumer) ~ 47 ns**, not the table's 37 (`tg_load`); `ulf`
+  (float tile from a uniform address, FP32 consumer: the softmax's read) is the same curve to the ns, a register address +3.
+- `tll_mma` (load, MMA, fillers - the compiler put the MMA right after its load in both source orders): 79.5 / 87.8 / 97.9 / 118 /
+  139: the MMA consumer blocks the stream until the tile arrives and costs 19 ns of stream time; fillers after it add at 0.52-0.65.
+- `tlm_k{1,2,4,8}_m{1,2,4}` (k loads then k x m MMAs, the chunk's pattern): all twelve within 3% of **L + k x m x 11.7 + c** at
+  one simdgroup - one exposed latency per group, 11.7 ns per MMA, dependent or not, nothing overlapped; the sim forecast them 4-50%
+  fast (an MMA = one 0.33 ns port slot, L 37). At 2/port the per-sg iteration is the two streams' MMAs serialized on the port
+  (k8_m4 799 ns = 64 x 12.5) with the loads' latency hidden by the partner (k1_m4 116 at both residencies).
+- `mmx2_{f,i,h}{16,32,64}` (four register-operand MMAs + non-foldable fillers): **the stream issues nothing during its own MMA's 16
+  clocks** - FP32 fma +0.6 ns each on top of 4 x 11.7, INT 3-op steps +0.66-0.74 per op, FP16 +0.59 per instruction (4-5 ns of
+  FP32 hides, no more). At 2/port **the partner's work does not run beside an MMA either**: f0 96.8 = 8 x 11.7 + 3, f64 176 =
+  93.6 + 128 x 0.64, i64 394 = 93.6 + 384 x 0.78; FP16 h64 143.8 = 93.6 + 128 x 0.39 (two streams' FP16 instructions issue two
+  per clock per port - the separate FP16 pipe; FP32 and INT one per clock, INT ~1.2 clocks). Rule C (the MMA holds only the FP32
+  pipe) matched the f-series at 2/port and failed INT (302 vs 394): **an MMA holds the port's issue** (`--mma-port-hold 11.7`).
+- `stf` (load, STORE of it in the next instruction, fillers): 61.1 / 60.5 / 49.8 / 66.5 = max(L, fillers) + c - **store
+  forwarding**: a store does not wait for its data at issue, it is queued and completes when the load returns (the sim's rule L +
+  fillers forecast 53 at N 32 and measured 49.8 < the N 0 point). The nsg 4 body loads a Q^T tile and spills it in the next
+  instruction at 21 sites; the sim exposed 36 ns at each, the profiler charges spill stores 39 ns per chunk in total
+  (`--store-fwd`, 770 ns off the 1/port body).
+- Ledger (probe construction): a tail that reads a tile the form never loads is UB and the compiler deletes the loop; affine filler
+  chains (`fma(h, a, b)`, `(u >> 3) ^ k`) are composed by the compiler into a handful of ops - use `fma(x, x, b)` and
+  `(u ^ k) + (u >> 5)`; two alternating filler chains are latency-bound at 2/port (132.8 vs 119.4 for the same body with four) -
+  check the register pattern; the compiler hoists an MMA to sit right after its tile load whatever the source order; `thread_elements()[0]`
+  alone narrows an 8x8 tile load to a 2-byte load (13189/13237) - the opcode in the MIR is the probe's identity, not the source.
+
+*3. What the rules do to the bodies (every device load cached = the resident-stream bodies, 5660 / 7430 ns per chunk).* The
+scorers run one rule set over the 56 probe rows, the two FA bodies and the six skinny ladders at once:
+
+| rule set | probes (tll/tlm 1 sg) | FA 2/port 5660 | FA 1/port 7430 | skinny ladders 1/port, 3/port |
+|---|---|---|---|---|
+| the 10-31 rules (`--tgmem-core --mma-fp32 8 --mma-fp32-h 6`) | 10 / 24% | -6.4% | +9.9% | 11.2% / 7.0% |
+| + `--store-fwd` | same | -8.2% | **-0.4%** | 11.2% / 7.0% |
+| `--mma-issue 11.7 --store-fwd` (the MMA holds its own stream) | 8 / 8% | -6.0% | +15.7% | 14.3% / 24% |
+| `--mma-port-hold 11.7 --store-fwd` (the MMA holds the port) | 8 / 8% | +26% | +17% | 14.3% / 23.6% |
+| `--mma-port-hold 8 --store-fwd` | - | - | - | 12.4% / 6.2% (a fit) |
+
+Reading. The probe-true rule (port hold 11.7 + store forwarding) is not a drop-in: with it the sim's remaining waits no longer hide.
+At 2/port the measured body is 378 x 11.7 (the two streams' MMAs, 4423) + 1726 x 0.65 (every other instruction at one per clock,
+1122) + 115 = 5660: **the hardware runs the pick's chunk with essentially no exposed wait**, the partner's MMAs cover every
+latency; the sim under the same rule reads 7143 because both of its streams wait at the same program points (barrier lockstep,
+TLD 37 per group x 43 softmax reads). At 1/port the body is 365 x 11.7 + 1774 x 0.65 = 5420 + **2010 ns of exposed waits**
+(27%): tile-load latency at the softmax reads and the Q^T loads, dependent chains, four barriers; the sim under the new rules
+exposes 3076 (FP32<-TLD 1547, MMA<-TLD 467, the rest small; the MMA<-MMA 897 is an accounting artifact of the hold). The skinny
+ladders at 3/port refuse the 11.7 hold (+24%) because their other unit rules (core-wide convert unit, tile-load costs, the FP32
+hold 8) were calibrated against an MMA priced at 10.6 + 8: the hold would have to be re-derived together with them, which is the
+fleet-model job, not this one. What stands: the pick's residency is MMA-hold-bound with the stream's 330 ns as its only exposed term;
+a half-simdgroup form (nsg 4) converges to the same stream-free chunk (5.20 vs 5.17 us) with 496 B of spill, so it is not a
+candidate; the one lever at the pick is the 330 ns of stream latency per chunk (5.5%), and a prefetch of chunk i+1's K slices
+during chunk i's PV is priced at that ceiling before it is built.
+
+*4. The profile of the resident-stream bodies (`nsg8res`, `nsg4res` in `profile-kv8448-nb4`; `perf/fa-wait-vs-stall.py` joins the
+sim's per-site waits, `nstream-sim --dump-waits`, with the profiler's per-site stall).* Hot-loop stall 769 ns per chunk per
+simdgroup at 2/port (13.6% of 5.66 us; hidden by the partner, the wall says) and 2902 at 1/port (39% of 7.43 us: the 2.0 us above
+plus the issue-rate difference). **The profiler charges a wait to the instruction AFTER the one that waited**: a float tile load
+(13249), its FP32 consumer at distance 1 with 0.0 ns, the next FP32 with 66 ns (@1016-1018), the same at every TLD -> FP32 pair
+(@268-270, @1700-1702); `--shift 1` moves each site's stall one instruction back before attributing it to a producer (the 11-01
+afternoon reconciliation's "the loads' consumers barely wait" was read without the shift - its device-load figure stands in
+magnitude, 220 ns at 1/port here, but every producer split in that section is off by one site). Shifted, at 1/port: waited-on
+TLD 808 ns (sim 2041), FP32 225 (126), SPL_LD 313 (120), INT 174 (216), DLD 84 (65); MMA 159 against the sim's 974, which is the
+hold's accounting artifact (a dependent MMA's 11.7 is counted as operand wait although the port hold would have held it). Per site
+the sim exposes 36 ns at each distance-1 tile-load consumer; the hardware exposes 8-14 ns at most of them and 66 at one. At 2/port
+the same: TLD 250 (sim 510), one 83-ns site, the rest ~11. **So the one-per-port residual, after store forwarding and the MMA
+hold, is the tile-load latency the simulator exposes at the softmax's reads: ~36 per group in the sim, ~10 in the hardware** -
+either the latency to a consumer right behind the load is shorter than the single-chain figure (the tll/ulf curves give L in
+26-34 once the loop's own ~26 ns is subtracted, not the 47 read with a 5-ns tail; the table's 37 sits in that range, and the
+profile says the exposed part at distance 1 is ~10), or the loads return in the order issued and the eighth of a burst is charged
+little. A pointer-chase chain through threadgroup memory (load -> address -> load) measures L directly and is the next probe; the
+sim then needs the exposed-at-distance-1 figure, not the chain figure, for tile loads.
+
+What the 1/port residual was, in the end: three mechanisms the simulator lacked (store forwarding ~770 ns; the MMA issue hold,
+which also tells where a load gets its cover; tile-load exposure ~1200 ns too high) and two measurement artifacts (the profiler's
+one-instruction attribution shift; the pick's "within 1%" from two cancelling errors). None of it is a lever on the pick: the
+pick's chunk is MMA-hold-bound with the K/V stream's 330 ns (5.5%) as its one exposed term, and a half-simdgroup form is not a
+candidate (same stream-free chunk, more spill).
+
 ## Log
+- 2026-11-01 evening: the one-per-port residual taken apart (exp/fa-decode-model): the stream priced with the body intact
+  (GGML_METAL_PROBE_RES=1: 5.5% at 2/port, 12.9% at 1/port = 7.5 / 13 ns per load; the pick's 'within 1%' was two errors
+  cancelling); probes: tile-load latency ~47 to any consumer, an MMA holds the PORT's issue for 16 clocks (fillers of either
+  stream add), store forwarding (a store does not wait for its data at issue), FP16 dual-issues across streams; the 2/port body
+  = MMA holds + one instruction per clock with no exposed wait, the 1/port body carries 2.0 us of exposed waits; store-fwd puts
+  the 1/port body within 0.4% under the old MMA pricing; the probe-true hold is not a drop-in (skinny 3/port +24%, the other
+  unit rules were calibrated around the old MMA price); barriers cost 0% at 1/port with the stream resident. Profile: the profiler charges a wait to the NEXT instruction (--shift 1); shifted, the hardware exposes
+  ~10 ns per tile-load group at the softmax reads where the sim exposes 36 = the residual's last piece; next probe = a tg pointer
+  chase for L. Section above.
 - 2026-11-01 evening: the batch-latency issue model built (nstream-sim --batch-lines / --batch-addr / --batch-width): the
   address-driven line model (K: one base, offsets 0..120 = one miss + 15 slices; V: four bases x two offsets twice; norms/scales/
   mask never open lines) lands 2/port within 1% at 300 ns and the mask arm right; 1/port stays +14% under every latency-shaped rule

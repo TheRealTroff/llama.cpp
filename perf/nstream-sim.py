@@ -48,6 +48,15 @@ ap.add_argument('--dld-tgmem', type=float, default=0.0, help='candidate rule: ea
 ap.add_argument('--dld-core', type=float, default=0.0, help='candidate rule: each device load occupies a CORE-WIDE memory unit for this many ns (like --tgmem-core for tile traffic)')
 ap.add_argument('--all-miss', action='store_true', help='every device load pays --loads (the FA decode tile: each K/V tile load is a new line; default = the skinny rule, first weight load per iteration)')
 ap.add_argument('--tg', type=int, default=0, help='threadgroup barriers: streams in groups of this many consecutive stream ids (ports k%%4, so --tg 8 at 2 sg/port = one 8-simdgroup threadgroup per core) wait at every barrier (op 466) until all of the group arrive (fa decode, 2026-10-31)')
+ap.add_argument('--no-tst-wait', action='store_true', help='sensitivity: drop the rule that a tile load waits for every earlier threadgroup store of the iteration to land (store->load 51 ns); the barrier is then the only store->load sync (2026-11-01, the 1/port residual)')
+ap.add_argument('--tld-lat', type=float, default=0.0, help='sensitivity: tile-load latency in ns instead of the table\'s tg_load (37)')
+ap.add_argument('--mma-lat', type=float, default=0.0, help='sensitivity: MMA result latency in ns instead of the table (11.7)')
+ap.add_argument('--mma-issue', type=float, default=0.0, help='candidate rule (2026-11-01 evening, tlm/tll probes): an MMA holds its OWN simdgroup\'s issue for this many ns (the stream issues nothing else for 16 clocks = 11.7), so k loads issued m MMAs ahead of their consumer get m x 11.7 ns of cover; 0 = the port slot only')
+ap.add_argument('--mma-pipe', type=float, default=0.0, help='override: ns an MMA occupies its port\'s MMA pipe (the table\'s port cost otherwise; measured 12.5 per MMA per port at two streams, tlm_k8_m4 2/port)')
+ap.add_argument('--mma-port-hold', type=float, default=0.0, help='candidate rule (2026-11-01 evening, mmx2 probes): an MMA holds its PORT\'s issue for this many ns (16 clocks = 11.7): no stream on that port issues anything meanwhile (FP32 and INT fillers of the partner stream add in full at 2/port: f64 176 = 8 x 11.7 + 128 x 0.64, i64 394 = 93.6 + 384 x 0.78)')
+ap.add_argument('--top-waits', type=int, default=0, help='print the N hot-loop sites with the largest operand wait per sg-iter (consumer, its waited-on producer)')
+ap.add_argument('--store-fwd', action='store_true', help='candidate rule (2026-11-01 evening): a store (spill store, threadgroup store, device store) does not wait for its data operand at issue - it is queued and completes when the operand arrives (the nsg 4 FA body loads a Q^T tile and spills it in the next instruction at 21 sites: the sim exposed 36 ns each, the profiler charges spill stores 39 ns per chunk in total)')
+ap.add_argument('--dump-waits', default='', help='write the per-site operand wait (ns per sg-iter, keyed by hot-loop pc) of the last N to this json, for a join against the profiler\'s per-site stall')
 ap.add_argument('--tgmem-core', action='store_true', help='threadgroup memory as ONE core-wide unit: tile load 0.9 ns, 16-byte store 3.9, 2-byte store 1.2 (tldS/tstA/tstB probes at 16 simdgroups) instead of per-port pipes')
 a = ap.parse_args()
 T = json.load(open(a.table)); LAT_OP = {int(k): v for k, v in T['opcodes'].items()}; MEM = T['memory']
@@ -74,8 +83,13 @@ for i in body:
         base = tuple(re.findall(r'\$r\d+(?:_r\d+)*', ops)); imms = re.findall(r'(?<![\w$])(-?\d+)(?![\w])', ops)
         off = int(imms[-2]) if len(imms) >= 2 else 0
         mw = re.search(r'load \(([^)]*)\)', i['text']); width = mw.group(1) if mw else ''
+    if sub == 'TLD' and a.tld_lat > 0: lat = a.tld_lat
+    if sub == 'MMA' and a.mma_lat > 0: lat = a.mma_lat
+    if sub == 'MMA' and a.mma_pipe > 0: cost = a.mma_pipe
     P.append(dict(d=d, u=u, sub=sub, pipe=pipe, cost=cost, lat=lat, act=act, op=i['op'], base=base, off=off, width=(width if sub == 'DLD' else '')))
+WPC = Counter(); WPROD = {}
 def run(N):
+    WPC.clear(); WPROD.clear()
     pipe_free = defaultdict(float); port_free = defaultdict(float); xu_free = 0.0; tgm_free = 0.0; dld_free = 0.0
     st = [dict(k=k, port=k % a.ports, pc=0, it=0, last=-a.issue + (k * 131.0) % 400, ready={}, tst=[], wload=False, own=defaultdict(float), iter_end=[], w_op=0.0, w_res=0.0, w_own=0.0, w_bar=0.0, rng=random.Random(a.seed * 1000 + k), w_by=Counter(), prod={}) for k in range(N * a.ports)]
     bars = {}   # (group, it, pc) -> {stream k: arrival time}; released when every member has arrived
@@ -85,8 +99,8 @@ def run(N):
         for s in st:
             if s['it'] >= a.iters: continue
             p = P[s['pc']]
-            t = max(s['last'] + a.issue, max([s['ready'].get(c, 0.0) for c in p['u']] + [0.0]), s['own'][p['sub']])
-            if p['sub'] == 'TLD' and s['tst']: t = max(t, max(s['tst']))
+            t = max(s['last'] + a.issue, (0.0 if (a.store_fwd and p['sub'] in ('SPL_ST', 'TST2', 'TST16', 'DST')) else max([s['ready'].get(c, 0.0) for c in p['u']] + [0.0])), s['own'][p['sub']])
+            if p['sub'] == 'TLD' and s['tst'] and not a.no_tst_wait: t = max(t, max(s['tst']))
             if a.tg and p['op'] == 466:
                 key = (s['k'] // a.tg, s['it'], s['pc']); arr = bars.setdefault(key, [{}, set()])
                 if s['k'] not in arr[0]: arr[0][s['k']] = t
@@ -94,9 +108,10 @@ def run(N):
                 t = max(arr[0].values()) + a.barrier_cost
             if best is None or t < best[0]: best = (t, s)
         t, s = best; p = P[s['pc']]; port = s['port']
-        if p['u'] and s['ready']:   # operand-wait attribution to the producer's pipe (once per issued instruction)
+        if p['u'] and s['ready'] and not (a.store_fwd and p['sub'] in ('SPL_ST', 'TST2', 'TST16', 'DST')):   # operand-wait attribution to the producer's pipe (once per issued instruction)
             rc = max(p['u'], key=lambda c: s['ready'].get(c, 0.0)); rt = s['ready'].get(rc, 0.0)
             if rt > s['last'] + a.issue: s['w_by'][s['prod'].get(rc, '-')] += rt - (s['last'] + a.issue)
+            if (a.top_waits or a.dump_waits) and rt > s['last'] + a.issue: WPC[s['pc']] += rt - (s['last'] + a.issue); WPROD[s['pc']] = s.get('prodpc', {}).get(rc, -1)
         if a.tg and p['op'] == 466:
             key = (s['k'] // a.tg, s['it'], s['pc']); arr = bars[key]; s['w_bar'] += t - arr[0][s['k']]; arr[1].add(s['k'])
             if len(arr[1]) == a.tg: del bars[key]
@@ -140,14 +155,18 @@ def run(N):
             key = (port, p['pipe']); start = max(start, pipe_free[key]); pipe_free[key] = start + p['cost']; busy[p['pipe']] += p['cost']; done_t = start + lat
         else: done_t = start + lat
         ready_ops = max([s['ready'].get(c, 0.0) for c in p['u']] + [0.0])
-        if p['sub'] == 'TLD' and s['tst']: ready_ops = max(ready_ops, max(s['tst']))
+        if a.store_fwd and p['sub'] in ('SPL_ST', 'TST2', 'TST16', 'DST'): done_t = max(done_t, ready_ops + lat)
+        if p['sub'] == 'TLD' and s['tst'] and not a.no_tst_wait: ready_ops = max(ready_ops, max(s['tst']))
+        if a.store_fwd and p['sub'] in ('SPL_ST', 'TST2', 'TST16', 'DST'): ready_ops = 0.0
         s['w_op'] += max(0.0, ready_ops - (s['last'] + a.issue)); s['w_res'] += start - max(t, s['last'] + a.issue); s['w_own'] += max(0.0, t - max(ready_ops, s['last'] + a.issue))
         port_free[port] = start + a.port_slot; s['last'] = start
+        if p['sub'] == 'MMA' and a.mma_issue > 0: s['last'] = start + a.mma_issue - a.issue   # the MMA holds this stream's issue
+        if p['sub'] == 'MMA' and a.mma_port_hold > 0: port_free[port] = start + a.mma_port_hold   # the MMA holds the port's issue
         if p['sub'] in OWN and OWN[p['sub']] > 0: s['own'][p['sub']] = start + OWN[p['sub']]
         if (a.batch_lines or a.batch_addr) and p['sub'] == 'DLD':
             if s.get('line_ready') is None: s['line_ready'] = done_t   # the miss that opened the lines
             elif (not a.batch_addr) or (not a.batch_width) or p['width'] == a.batch_width: done_t = max(done_t, s['line_ready'])   # a slice of the same lines: ready when the miss returns
-        for c in p['d']: s['ready'][c] = done_t; s['prod'][c] = p['sub']
+        for c in p['d']: s['ready'][c] = done_t; s['prod'][c] = p['sub']; s.setdefault('prodpc', {})[c] = s['pc']
         if p['sub'] in ('TST2', 'TST16'): s['tst'].append(done_t)
         s['pc'] += 1
         if s['pc'] == len(P):
@@ -170,5 +189,13 @@ for N in [int(x) for x in a.sgs.split(',')]:
     t_sg, util, w = run(N)
     print(f"{N:7d} {N * a.ports:8d} {t_sg:14.0f} {N * a.ports / t_sg * 1e3:12.1f}   " + ' '.join(f"{k} {v:4.2f}" for k, v in sorted(util.items(), key=lambda x: -x[1]) if v > 0.02)
           + f"   | per sg-iter: operand wait {w['w_op']:.0f} ns, own-unit wait {w['w_own']:.0f}, blocked by port/pipe {w['w_res']:.0f}, at barriers {w['w_bar']:.0f}, issuing {len(P) * a.issue:.0f}")
+    if a.dump_waits:
+        nit_ = N * a.ports * a.iters; json.dump({str(pc): {'wait': w_ / nit_, 'sub': P[pc]['sub'], 'text': body[pc]['text'][:90], 'prod_pc': WPROD.get(pc, -1), 'prod_sub': (P[WPROD[pc]]['sub'] if WPROD.get(pc, -1) >= 0 else '-')} for pc, w_ in WPC.items()}, open(a.dump_waits, 'w'))
+    if a.top_waits:
+        nit_ = N * a.ports * a.iters
+        pairs = Counter()
+        for pc, w_ in WPC.items(): pairs[(P[pc]['sub'], P[WPROD[pc]]['sub'] if WPROD.get(pc, -1) >= 0 else '-')] += w_ / nit_
+        print('      operand wait by (consumer <- producer) class, ns/iter: ' + ' '.join(f"{c}<-{pr}:{v:.0f}" for (c, pr), v in pairs.most_common(12)))
+        for pc, w_ in WPC.most_common(a.top_waits): print(f"      wait {w_ / nit_:6.0f} ns/iter  @{pc:4d} {P[pc]['sub']:6s} {body[pc]['text'][:70]:70s} <- @{WPROD.get(pc, -1):4d} {(P[WPROD[pc]]['sub'] if WPROD.get(pc, -1) >= 0 else '-'):6s} {(body[WPROD[pc]]['text'][:60] if WPROD.get(pc, -1) >= 0 else '')}")
     if a.batch_addr: print(f"      line model: {w['misses']:.1f} line-opening loads of {w['loads']:.0f} device loads per sg-iter")
     print('      operand wait by producer pipe (ns per sg-iter): ' + ' '.join(f"{k}:{v:.0f}" for k, v in w['w_by'].most_common(8)))

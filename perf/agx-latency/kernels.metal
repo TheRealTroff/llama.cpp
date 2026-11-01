@@ -1697,3 +1697,121 @@ kernel void NAME (device const uint * d [[buffer(0)]], device float * o [[buffer
          + c8.thread_elements()[0] + c9.thread_elements()[1] + c10.thread_elements()[0] + c11.thread_elements()[1] + c12.thread_elements()[0] + c13.thread_elements()[1] + c14.thread_elements()[0] + c15.thread_elements()[1]; }
 STRMX(strm_ldxmma, 1)
 STRMX(strm_xmma, 0)
+
+// ---- tile-load latency vs distance (2026-11-01 evening, the one-per-port residual of the FA decode model): one 8x8 half tile load per
+// iteration (op 13201, the FA tile's Q^T / K operand loads) from a per-simdgroup ring of 8 tiles, N independent FP32 fmas on four chains
+// between the load and its consumer (tll_alu: a half add through thread_elements; tll_mma: an MMA with the tile as A), or after the
+// consumer (tll_mmaq: load, MMA, fillers - does an MMA whose A operand is still in flight block issue?; tll_alu2: load, add, fillers =
+// the in-order control). Under the simulator's rules (issue blocks at a consumer whose operand is not ready) alu/mma read
+// max(L, ~0.8 N) + c and mmaq/alu2 read L + 0.8 N + c; a queued MMA would make mmaq read like mma. The FA body's tile loads sit 4-12
+// instructions ahead of their consumers, 0-5 other tile loads in between (nsg4-chunk.join), so N = 0..16 is the tile's range and
+// N = 32..96 finds the knee (L / 0.8).
+#define TLLF4 f0 = fma(f0, fa, fb); f1 = fma(f1, fa, fb); f2 = fma(f2, fa, fb); f3 = fma(f3, fa, fb);
+#define TLLF16 TLLF4 TLLF4 TLLF4 TLLF4
+#define TLLF0
+#define TLLF32 TLLF16 TLLF16
+#define TLLF64 TLLF32 TLLF32
+#define TLLF96 TLLF64 TLLF32
+#define TLL_SIG(NAME) kernel void NAME(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], constant uint & nbytes [[buffer(3)]], threadgroup half * sm [[threadgroup(0)]])
+#define TLL_HEAD FILL_TG(sm) simdgroup_half8x8 m0; simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+1] & 1) * half(1e-3f)); simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f); \
+    half h = half(d[t] & 7); float fa = float(d[t+2] & 1) * 0.5f + 0.5f, fb = float(d[t+3] & 1) * 1e-3f, f0 = float(d[t+4] & 1), f1 = f0 + 1.f, f2 = f0 + 2.f, f3 = f0 + 3.f; threadgroup const half * ring = sm + (sg & 7) * 512;
+#define TLL_TAIL o[t] = float(h) + f0 + f1 + f2 + f3 + c0.thread_elements()[0] + c0.thread_elements()[1];
+#define TLL_ALU h += m0.thread_elements()[0];
+#define TLL_MMA simdgroup_multiply_accumulate(c0, m0, b0, c0);
+#define TLL(NAME, A, B, C) TLL_SIG(NAME) { TLL_HEAD for (uint i = 0; i < n; ++i) { simdgroup_load(m0, ring + (i & 7) * 64, 8, 0, false); A B C } TLL_TAIL }
+#define TLL_SET(N) TLL(tll_alu_f##N, TLLF##N, TLL_ALU, ) TLL(tll_mma_f##N, TLLF##N, TLL_MMA, ) TLL(tll_mmaq_f##N, TLL_MMA, TLLF##N, ) TLL(tll_alu2_f##N, TLL_ALU, TLLF##N, )
+TLL_SET(0)
+TLL_SET(16)
+TLL_SET(32)
+TLL_SET(64)
+TLL_SET(96)
+
+// ---- k tile loads then k x m MMAs (2026-11-01 evening, the one-per-port residual): the FA chunk's pattern - a group of independent tile
+// loads from a per-simdgroup ring (16 tiles; the iteration's base advances, each load at a fixed offset from it), each feeding m MMAs into
+// m accumulators (B fixed), the next group right after. At one simdgroup the in-order model with a queue-free MMA says
+// T = L + k x m x 11.7 + ...; a group's latency hidden under the previous group's MMAs says T = max(L, k x m x 11.7). Forecast frozen from
+// each probe's own MIR (mir2join + nstream-sim). Ledger: a tail that reads a tile the form never loads is UB and the compiler deletes the loop.
+#define TLM_SIG(NAME) kernel void NAME(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], constant uint & nbytes [[buffer(3)]], threadgroup half * sm [[threadgroup(0)]])
+#define TLM_HEAD FILL_TG(sm) simdgroup_half8x8 m0, m1, m2, m3, m4, m5, m6, m7; simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+1] & 1) * half(1e-3f)); \
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f), c1 = c0, c2 = c0, c3 = c0; threadgroup const half * ring = sm + (sg & 7) * 1024;
+#define TLM_TAIL o[t] = c0.thread_elements()[0] + c1.thread_elements()[1] + c2.thread_elements()[0] + c3.thread_elements()[1];
+#define TLM_LD(M, J) simdgroup_load(M, base + (J) * 64, 8, 0, false);
+#define TLM_M1(M) simdgroup_multiply_accumulate(c0, M, b0, c0);
+#define TLM_M2(M) simdgroup_multiply_accumulate(c0, M, b0, c0); simdgroup_multiply_accumulate(c1, M, b0, c1);
+#define TLM_M4(M) simdgroup_multiply_accumulate(c0, M, b0, c0); simdgroup_multiply_accumulate(c1, M, b0, c1); simdgroup_multiply_accumulate(c2, M, b0, c2); simdgroup_multiply_accumulate(c3, M, b0, c3);
+#define TLM_K1(MM) TLM_LD(m0, 0) MM(m0)
+#define TLM_K2(MM) TLM_LD(m0, 0) TLM_LD(m1, 1) MM(m0) MM(m1)
+#define TLM_K4(MM) TLM_LD(m0, 0) TLM_LD(m1, 1) TLM_LD(m2, 2) TLM_LD(m3, 3) MM(m0) MM(m1) MM(m2) MM(m3)
+#define TLM_K8(MM) TLM_LD(m0, 0) TLM_LD(m1, 1) TLM_LD(m2, 2) TLM_LD(m3, 3) TLM_LD(m4, 4) TLM_LD(m5, 5) TLM_LD(m6, 6) TLM_LD(m7, 7) MM(m0) MM(m1) MM(m2) MM(m3) MM(m4) MM(m5) MM(m6) MM(m7)
+#define TLM(K, M) TLM_SIG(tlm_k##K##_m##M) { TLM_HEAD for (uint i = 0; i < n; ++i) { threadgroup const half * base = ring + (i & 7) * 64; TLM_K##K(TLM_M##M) } TLM_TAIL }
+TLM(1, 1) TLM(1, 2) TLM(1, 4)
+TLM(2, 1) TLM(2, 2) TLM(2, 4)
+TLM(4, 1) TLM(4, 2) TLM(4, 4)
+TLM(8, 1) TLM(8, 2) TLM(8, 4)
+
+// ---- does an MMA hold its simdgroup's issue? (2026-11-01 evening): four independent register-operand MMAs (four accumulators, A/B fixed)
+// per iteration plus N independent fillers on four chains - FP32 fma (mmx_fN), INT shift/xor (mmx_iN), FP16 fma (mmx_hN). If the stream
+// issues nothing during an MMA's 16 clocks, T = 4 x 11.7 + N x (filler issue) + c; if fillers dual-issue under the MMAs, T = max(46.8, N x issue) + c,
+// per pipe. The FA chunk interleaves 365 MMAs with 607 INT and 382 FP32 ops per simdgroup; tll_mma's FP32 fillers after a load-waiting MMA cost 0.52-0.65 each.
+#define MMX_SIG(NAME) kernel void NAME(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], constant uint & nbytes [[buffer(3)]], threadgroup half * sm [[threadgroup(0)]])
+#define MMX_HEAD simdgroup_half8x8 a0 = make_filled_simdgroup_matrix<half, 8>(half(d[t] & 1) * half(1e-3f)), b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+1] & 1) * half(1e-3f)); \
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f), c1 = c0, c2 = c0, c3 = c0; \
+    float fa = float(d[t+2] & 1) * 0.5f + 0.5f, fb = float(d[t+3] & 1) * 1e-3f, f0 = float(d[t+4] & 1), f1 = f0 + 1.f, f2 = f0 + 2.f, f3 = f0 + 3.f; \
+    uint u0 = d[t+5], u1 = d[t+6], u2 = d[t+7], u3 = d[t+8], uk = d[t+9] | 1u; half h0 = half(d[t+10] & 7), h1 = h0 + 1.0h, h2 = h0 + 2.0h, h3 = h0 + 3.0h, ha = half(d[t+11] & 1) * 0.5h + 0.5h, hb = half(d[t+12] & 1) * 1e-3h;
+#define MMX_TAIL o[t] = c0.thread_elements()[0] + c1.thread_elements()[1] + c2.thread_elements()[0] + c3.thread_elements()[1] + f0 + f1 + f2 + f3 + float(u0 ^ u1 ^ u2 ^ u3) + float(h0 + h1 + h2 + h3);
+#define MMX_MMA4 simdgroup_multiply_accumulate(c0, a0, b0, c0); simdgroup_multiply_accumulate(c1, a0, b0, c1); simdgroup_multiply_accumulate(c2, a0, b0, c2); simdgroup_multiply_accumulate(c3, a0, b0, c3);
+#define MMX_F4 f0 = fma(f0, fa, fb); f1 = fma(f1, fa, fb); f2 = fma(f2, fa, fb); f3 = fma(f3, fa, fb);
+#define MMX_I4 u0 = (u0 >> 3) ^ uk; u1 = (u1 >> 3) ^ uk; u2 = (u2 >> 3) ^ uk; u3 = (u3 >> 3) ^ uk;
+#define MMX_H4 h0 = fma(h0, ha, hb); h1 = fma(h1, ha, hb); h2 = fma(h2, ha, hb); h3 = fma(h3, ha, hb);
+#define MMX_R16(X) X X X X
+#define MMX_R32(X) MMX_R16(X) MMX_R16(X)
+#define MMX_R64(X) MMX_R32(X) MMX_R32(X)
+#define MMX(NAME, FILL) MMX_SIG(NAME) { MMX_HEAD for (uint i = 0; i < n; ++i) { MMX_MMA4 FILL } MMX_TAIL }
+MMX(mmx_f0, )
+MMX(mmx_f16, MMX_R16(MMX_F4)) MMX(mmx_f32, MMX_R32(MMX_F4)) MMX(mmx_f64, MMX_R64(MMX_F4))
+MMX(mmx_i16, MMX_R16(MMX_I4)) MMX(mmx_i32, MMX_R32(MMX_I4)) MMX(mmx_i64, MMX_R64(MMX_I4))
+MMX(mmx_h16, MMX_R16(MMX_H4)) MMX(mmx_h32, MMX_R32(MMX_H4)) MMX(mmx_h64, MMX_R64(MMX_H4))
+// mmx2: the same with NON-FOLDABLE filler chains (the affine fma(h, ha, hb) and (u >> 3) ^ k chains above were composed by the compiler into
+// a handful of ops; ledger): FP32 f = fma(f, f, fb), INT u = (u ^ uk) + (u >> 5) (3 ops), FP16 h = fma(h, h, hb).
+#define MMX2_F4 f0 = fma(f0, f0, fb); f1 = fma(f1, f1, fb); f2 = fma(f2, f2, fb); f3 = fma(f3, f3, fb);
+#define MMX2_I4 u0 = (u0 ^ uk) + (u0 >> 5); u1 = (u1 ^ uk) + (u1 >> 5); u2 = (u2 ^ uk) + (u2 >> 5); u3 = (u3 ^ uk) + (u3 >> 5);
+#define MMX2_H4 h0 = fma(h0, h0, hb); h1 = fma(h1, h1, hb); h2 = fma(h2, h2, hb); h3 = fma(h3, h3, hb);
+MMX(mmx2_f16, MMX_R16(MMX2_F4)) MMX(mmx2_f32, MMX_R32(MMX2_F4)) MMX(mmx2_f64, MMX_R64(MMX2_F4))
+MMX(mmx2_i16, MMX_R16(MMX2_I4)) MMX(mmx2_i32, MMX_R32(MMX2_I4)) MMX(mmx2_i64, MMX_R64(MMX2_I4))
+MMX(mmx2_h16, MMX_R16(MMX2_H4)) MMX(mmx2_h32, MMX_R32(MMX2_H4)) MMX(mmx2_h64, MMX_R64(MMX2_H4))
+
+// ---- two more consumer forms for the one-per-port residual (2026-11-01 evening). (a) the FA softmax's read: a FLOAT 8x8 tile (op 13249, <2 x s32>
+// per lane) loaded from a uniform threadgroup address (ulf_*: fixed per iteration modulo a 4-tile ring on the uniform path) or a register address
+// (rlf_*), N fp32 fillers, then an FP32 consumer of thread_elements - the latency the sim prices at 37 on 143 of the nsg 4 body's 263 tile loads.
+// (b) store forwarding: a half tile loaded then STORED to another threadgroup location in the next instruction (stf_*), N fillers after; if the store
+// waits for its data at issue, T = L + N x 0.65 + c (the sim's rule); if the store is queued and completes when the load returns (--store-fwd),
+// T = max(L, N x 0.65) + c. stfc_* = the control: load, N fillers, store.
+#define ULF_HEAD FILL_TG(sm) simdgroup_float8x8 g0; float fa = float(d[t+2] & 1) * 0.5f + 0.5f, fb = float(d[t+3] & 1) * 1e-3f, f0 = float(d[t+4] & 1), f1 = f0 + 1.f, f2 = f0 + 2.f, f3 = f0 + 3.f, acc = 0.f; \
+    threadgroup const float * fr = (threadgroup const float *) sm + (sg & 7) * 256;
+#define ULF_TAIL o[t] = acc + f0 + f1 + f2 + f3;
+#define ULF(NAME, ADDR, FILL) TLL_SIG(NAME) { ULF_HEAD for (uint i = 0; i < n; ++i) { simdgroup_load(g0, ADDR, 8, 0, false); FILL acc += g0.thread_elements()[0]; } ULF_TAIL }
+#define ULF_SET(N) ULF(ulf_f##N, fr + (i & 3) * 64, TLLF##N) ULF(rlf_f##N, fr + ((i * 5 + (uint) acc) & 3) * 64, TLLF##N)
+ULF_SET(0) ULF_SET(16) ULF_SET(32) ULF_SET(64)
+#define STF_HEAD FILL_TG(sm) simdgroup_half8x8 m0; float fa = float(d[t+2] & 1) * 0.5f + 0.5f, fb = float(d[t+3] & 1) * 1e-3f, f0 = float(d[t+4] & 1), f1 = f0 + 1.f, f2 = f0 + 2.f, f3 = f0 + 3.f; \
+    threadgroup const half * ring = sm + (sg & 7) * 1024; threadgroup half * dst = sm + (sg & 7) * 1024 + 512;
+#define STF_TAIL threadgroup_barrier(mem_flags::mem_threadgroup); o[t] = f0 + f1 + f2 + f3 + float(dst[tid & 31]);
+#define STF(NAME, A, B, C) TLL_SIG(NAME) { STF_HEAD for (uint i = 0; i < n; ++i) { simdgroup_load(m0, ring + (i & 7) * 64, 8, 0, false); A B C } STF_TAIL }
+#define STF_ST simdgroup_store(m0, dst + (i & 7) * 64, 8, 0, false);
+#define STF_SET(N) STF(stf_f##N, STF_ST, TLLF##N, ) STF(stfc_f##N, TLLF##N, STF_ST, )
+STF_SET(0) STF_SET(16) STF_SET(32) STF_SET(64)
+
+// ---- store-to-load forwarding in threadgroup memory (2026-11-01 night): the FA softmax reloads the score tile its own simdgroup just stored
+// (13249 <2 x s32> loads consumed at distance 1) and the profiler charges those consumers ~0 ns, where the plain float-tile load (ulf) is 47 ns.
+// stlf_same: store a float 8x8 tile, load the same address back, consume at distance 1; stlf_other: load an address nobody stored in the loop;
+// stlf_same_bar / stlf_other_bar: a threadgroup barrier between the store and the load (the tile's softmax has one); stlf_same_f16: 16 fp32 fillers
+// between store and load. If the load is served from the simdgroup's store queue, same ~ store + a few ns and other ~ store + 47.
+#define STLF_HEAD FILL_TG(sm) simdgroup_float8x8 g0, c0 = make_filled_simdgroup_matrix<float, 8>(float(d[t] & 3) * 0.25f); float acc = 0.f, fa = float(d[t+2] & 1) * 0.5f + 0.5f, fb = float(d[t+3] & 1) * 1e-3f, f0 = float(d[t+4] & 1), f1 = f0 + 1.f, f2 = f0 + 2.f, f3 = f0 + 3.f; \
+    threadgroup float * p = (threadgroup float *) sm + (sg & 7) * 512; threadgroup const float * q = p + 256;
+#define STLF_TAIL o[t] = acc + f0 + f1 + f2 + f3;
+#define STLF(NAME, MID, LDADDR) TLL_SIG(NAME) { STLF_HEAD for (uint i = 0; i < n; ++i) { simdgroup_store(c0, p + (i & 3) * 64, 8, 0, false); MID simdgroup_load(g0, LDADDR, 8, 0, false); acc += g0.thread_elements()[0]; ((thread float2 &) c0.thread_elements()).x += 1.0f; } STLF_TAIL }
+STLF(stlf_same, , p + (i & 3) * 64)
+STLF(stlf_other, , q + (i & 3) * 64)
+STLF(stlf_same_bar, threadgroup_barrier(mem_flags::mem_threadgroup);, p + (i & 3) * 64)
+STLF(stlf_other_bar, threadgroup_barrier(mem_flags::mem_threadgroup);, q + (i & 3) * 64)
+STLF(stlf_same_f16, TLLF16, p + (i & 3) * 64)
+STLF(stlf_other_f16, TLLF16, q + (i & 3) * 64)

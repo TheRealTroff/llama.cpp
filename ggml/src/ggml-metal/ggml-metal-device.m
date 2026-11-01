@@ -257,6 +257,12 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
                         [prep setObject:[NSString stringWithUTF8String:env] forKey:@"GGML_METAL_PROBE"];
                         GGML_LOG_WARN("%s: GGML_METAL_PROBE=%s - kernel deletion probe, GARBAGE OUTPUT\n", __func__, env);
                     }
+                    // GGML_METAL_PROBE_RES=1: the K/V stream made cache-resident (composable with any probe arm), garbage output
+                    const char * envr = getenv("GGML_METAL_PROBE_RES");
+                    if (envr && envr[0] != '\0') {
+                        [prep setObject:[NSString stringWithUTF8String:envr] forKey:@"GGML_METAL_PROBE_RES"];
+                        GGML_LOG_WARN("%s: GGML_METAL_PROBE_RES=%s - cache-resident K/V stream probe, GARBAGE OUTPUT\n", __func__, envr);
+                    }
                     // GGML_METAL_FORM=<n>: a real source form under test (byte-identical candidates), same mechanism
                     const char * envf = getenv("GGML_METAL_FORM");
                     if (envf && envf[0] != '\0') {

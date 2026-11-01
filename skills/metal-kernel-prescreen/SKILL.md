@@ -661,3 +661,24 @@ in their inputs; consume whole values; read the histogram.
   the compiler fold the MMAs that consume it (the FA arm 1 lost 93 QK MMAs with its tile loads): keep deleted operands
   runtime-valued (probe 8: the tiles loaded once and reused). The matrix pipe is not pipelined (a dependent MMA pair costs what an
   independent pair costs: mma_qk_chain2 probe), so reordering MMAs inside a chain cannot pay - forecast 'no gain', measured -0.3%.
+
+## Micro-probe construction and reading, learned 2026-11-01 evening (fa-decode-model, `perf/kernel-perf-model.md` "the one-per-port residual taken apart")
+
+- **Check the compiled loop before timing, every time** (`mir-check.py` + a position dump of the loop block): the compiler
+  (a) deleted whole loops whose tail read a tile the form never loaded (UB), (b) composed affine filler chains (`fma(h, a, b)`,
+  `(u >> 3) ^ k`) into a handful of ops - use `fma(x, x, b)` and `(u ^ k) + (u >> 5)`, (c) hoisted an MMA to sit right after its tile
+  load whatever the source order, (d) forwarded a stored tile to the following load of the same address when no barrier sat between
+  (the load vanished), (e) narrowed an 8x8 tile load to a 2-byte load when only `thread_elements()[0]` was used. The opcode in the
+  MIR is the probe's identity, not the source.
+- **Filler chains: four or more independent, and check the register pattern.** Two alternating chains were latency-bound at 2/port
+  (132.8 vs 119.4 ns for the same body with four chains), identical at one simdgroup.
+- **Freeze the forecast as the simulator's own number on the probe's MIR** (`mir2join.py` + `nstream-sim.py`) next to a hand model;
+  write it to the results file before the first GPU run. The scorers `perf/probe-rule-score.py` (every probe + the FA bodies) and
+  `perf/skinny-rule-score.py` (the six skinny ladders) take one rule string, so a candidate rule is judged on everything at once:
+  a rule that fixes the FA body and breaks the skinny ladders is a fit, not a mechanism.
+- **The profiler charges a wait to the instruction AFTER the one that waited** (`fa-wait-vs-stall.py --shift 1`): a load, its
+  consumer at 0 ns, the next instruction with the stall. Any per-producer stall attribution without the shift is off by one site.
+- **A deletion arm with the body intact beats one that removes work**: `GGML_METAL_PROBE_RES=1` wraps the K/V key index to a
+  128-key window (one AND added) and priced the stream at 5.5% / 12.9% where the no-stream arm had folded 100 MMAs away with it.
+- zsh does not word-split `$VAR` in a command line: run multi-argument loops under `bash -c` or `bash <<'BASH'`; macOS bash has no
+  associative arrays (`declare -A`) - use python for tables.

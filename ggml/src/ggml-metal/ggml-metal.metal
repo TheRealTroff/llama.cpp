@@ -30,9 +30,21 @@ using namespace metal;
 // and prices one deletion in the Turbo4 TR decode tile: 1 = no Q^T tile loads in QK (filled tiles), 2 = no online softmax
 // (P = raw scores), 3 = no chunk barriers, 4 = no table lookup in the dequant (bytes and norms still loaded), 5 = no mask
 // staging/add on the GQA route, 6 = no K/V device stream (bytes and norms from the lane id), 7 = no QK MMAs (operands
-// consumed by f32 adds), 8 = the Q^T tiles of dims [64, DK) loaded once per chunk (the loads deleted, the MMAs kept)
+// consumed by f32 adds), 8 = the Q^T tiles of dims [64, DK) loaded once per chunk (the loads deleted, the MMAs kept),
+// GGML_METAL_PROBE_RES=1 (2026-11-01 evening, composable with any arm): the K/V stream made cache-resident - the key index of the
+// K and V row pointers wraps to a 128-key window (ic & 127: 128 x 132 B x 2 = 34 KB per KV head, L2-resident); the mask rows, the
+// chunk count and every instruction of the body stay (one AND per chunk added) = the stream's exposed latency with the body intact,
+// at any residency; with an arm, that arm's deletion priced without the stream confound
 #ifndef GGML_METAL_PROBE
 #define GGML_METAL_PROBE 0
+#endif
+#ifndef GGML_METAL_PROBE_RES
+#define GGML_METAL_PROBE_RES 0
+#endif
+#if GGML_METAL_PROBE_RES
+#define TR_IC(ic) ((ic) & 127)
+#else
+#define TR_IC(ic) (ic)
 #endif
 // GGML_METAL_FORM=<n>: the same hook for REAL (byte-identical) source forms under test: 1 = QK MMA order per 16-dim step =
 // the three accumulators' mk[0] products, then their mk[1] products (the pick issues each accumulator's pair back to back)
@@ -14395,7 +14407,7 @@ void kernel_flash_attn_ext_impl(
                     FOR_UNROLL (short qt = 0; qt < NQT*NB; ++qt) {
                         mqk[ccc*NQT*NB + qt] = make_filled_simdgroup_matrix<qk_t, 8>((qk_t) 0.0f);
                     }
-                    pkr[ccc] = k + (ic + 8*(ccc*NSG + sgitg) + lr)*args.nb11;
+                    pkr[ccc] = k + (TR_IC(ic) + 8*(ccc*NSG + sgitg) + lr)*args.nb11;
                 }
 
                 // dims [0, 64): the register head holds the first qr Q^T tiles (qr <= 8 on this path)
@@ -14836,14 +14848,14 @@ void kernel_flash_attn_ext_impl(
                             simdgroup_load(vs[qt], ss + qt*8*SH + 8*cc, SH, 0, false);
                         }
 
-                        device const char * pvr = v + (ic + 8*cc + lr)*args.nb21;
+                        device const char * pvr = v + (TR_IC(ic) + 8*cc + lr)*args.nb21;
 
                         if constexpr (TRM >= 3) {
                             // this lane's two P elements are keys lc, lc+1 of the tile: scale by those rows' norms
                             // for the block this simdgroup's dims lie in
                             const short  d0 = 8*NO*sgitg;
-                            const float2 nv = float2(TRV_NORM(v + (ic + 8*cc + lc + 0)*args.nb21, d0),
-                                                     TRV_NORM(v + (ic + 8*cc + lc + 1)*args.nb21, d0));
+                            const float2 nv = float2(TRV_NORM(v + (TR_IC(ic) + 8*cc + lc + 0)*args.nb21, d0),
+                                                     TRV_NORM(v + (TR_IC(ic) + 8*cc + lc + 1)*args.nb21, d0));
                             FOR_UNROLL (short qt = 0; qt < NQT; ++qt) {
                                 thread float2 & e = (thread float2 &) vs[qt].thread_elements();
                                 e *= nv;
