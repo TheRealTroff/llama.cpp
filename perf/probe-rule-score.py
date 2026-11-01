@@ -18,20 +18,24 @@ def sim(join, extra):
         m = re.match(r'\s+(\d+)\s+\d+\s+(\d+)\s', l)
         if m: return float(m.group(2))
     return float('nan')
-RESID = {('1', '32'): ('1sg', ['--sgs', '1', '--ports', '1']), ('18', '128'): ('1/port', ['--sgs', '1']), ('18', '256'): ('2/port', ['--sgs', '2'])}
+RESID = {('1', '32'): ('1sg', ['--sgs', '1', '--ports', '1']), ('18', '128'): ('1/port', ['--sgs', '1']), ('18', '256'): ('2/port', ['--sgs', '2']), ('18', '384'): ('3/port', ['--sgs', '3']), ('18', '512'): ('4/port', ['--sgs', '4'])}
+JOINDIR = {'mmx2': 'mmx', 'mmx3': 'mmx3'}   # probe group -> scratch mir dir; group mmx2 = the mmx2_* rows plus the mmx_f0 control, from mmx-probe.txt and mmx-resid-probe.txt
 def joindir(prefix):
     if a.joins: return a.joins
     for s in SCR:
-        d = os.path.join(s, 'mir-' + prefix)
+        d = os.path.join(s, 'mir-' + JOINDIR.get(prefix, prefix))
         if os.path.isdir(d): return d
     return None
 errs = {}
 for pfx in a.probes.split(','):
     if not pfx: continue
     d = joindir(pfx); rows = []
-    for l in open(os.path.join(RES, pfx + '-probe.txt')):
-        m = re.match(r'^(\w+) tg=(\d+) threads=(\d+) .*-> ([\d.]+) ns per iteration', l)
-        if m and m.group(1).startswith(pfx + '_'): rows.append((m.group(1), m.group(2), m.group(3), float(m.group(4))))
+    files = [os.path.join(RES, JOINDIR.get(pfx, pfx) + '-probe.txt'), os.path.join(RES, JOINDIR.get(pfx, pfx) + '-resid-probe.txt')]
+    for f in files:
+        if not os.path.exists(f): continue
+        for l in open(f):
+            m = re.match(r'^(\w+) tg=(\d+) threads=(\d+) .*-> ([\d.]+) ns per iteration', l)
+            if m and (m.group(1).startswith(pfx + '_') or (pfx in ('mmx2', 'mmx3') and m.group(1) == 'mmx_f0')): rows.append((m.group(1), m.group(2), m.group(3), float(m.group(4))))
     seen = set()
     for k, tg, th, meas in rows:
         if (k, tg, th) in seen: continue   # first measurement of a repeated row

@@ -1334,7 +1334,9 @@ arm 4 1.003 vs 0.979 (the table lookup is not free); arm 7 1.245 vs 1.114 (conve
   FP32 hides, no more). At 2/port **the partner's work does not run beside an MMA either**: f0 96.8 = 8 x 11.7 + 3, f64 176 =
   93.6 + 128 x 0.64, i64 394 = 93.6 + 384 x 0.78; FP16 h64 143.8 = 93.6 + 128 x 0.39 (two streams' FP16 instructions issue two
   per clock per port - the separate FP16 pipe; FP32 and INT one per clock, INT ~1.2 clocks). Rule C (the MMA holds only the FP32
-  pipe) matched the f-series at 2/port and failed INT (302 vs 394): **an MMA holds the port's issue** (`--mma-port-hold 11.7`).
+  pipe) matched the f-series at 2/port and failed INT (302 vs 394): ~~**an MMA holds the port's issue** (`--mma-port-hold 11.7`)~~
+  **REFUTED 2026-11-01 night at 3-4 per port** (the dense INT rows were the INT pipe's own rate, not a hold; rule N below: MMA unit +
+  FP32 pipe + own stream, partner INT/FP16/memory free).
 - `stf` (load, STORE of it in the next instruction, fillers): 61.1 / 60.5 / 49.8 / 66.5 = max(L, fillers) + c - **store
   forwarding**: a store does not wait for its data at issue, it is queued and completes when the load returns (the sim's rule L +
   fillers forecast 53 at N 32 and measured 49.8 < the N 0 point). The nsg 4 body loads a Q^T tile and spills it in the next
@@ -1396,11 +1398,69 @@ one-instruction attribution shift; the pick's "within 1%" from two cancelling er
 pick's chunk is MMA-hold-bound with the K/V stream's 330 ns (5.5%) as its one exposed term, and a half-simdgroup form is not a
 candidate (same stream-free chunk, more spill).
 
+**The MMA port hold taken apart (2026-11-01 night, owner: "the contradiction sounds intriguing. How *can* we attack it? ... Attack the
+ladder"; branch `exp/fa-decode-model`).** The contradiction: the mmx2 probes (above) said an MMA holds its PORT's issue for 16 clocks
+(partner FP32 and INT fillers added in full at 2 per port), while the six skinny tiles at 3 per port run faster than that rule allows.
+Desk check first - MMA count x 11.7 plus every other instruction at one clock, times three streams, against the measured 3-per-port
+k-step: q4_0 1011 vs 887 (1.14), q4_K 1046/1000 (1.05), q5_K 1301/1126 (1.16), q3_K 1237/1106 (1.12), iq4_xs 1035/1062 (0.97),
+q6_K 1231/1204 (1.02). Four tiles beat the strict sum, so the contradiction is in the hardware, not the simulator; iq4_xs and q6_K
+only match because each carries a known extra cost (gather latency, register bfe). Four-step ladder, forecasts frozen before each run
+(results `fa-model-oct31/mmx-resid-probe.txt`, `mmx3-probe.txt`, `mmxh-probe.txt`; probes `mmx3_*`, `mmxh_*`, `mmxo_*` in kernels.metal).
+
+1. **The existing mmx2 probes at 3 and 4 per port.** The hold fails by filler CLASS: ns per filler on top of the MMAs at 1sg/2/3/4
+   per port - FP32 fma 0.59/0.62/0.63/0.63 (never hides), INT sparse 0.66/0.36/0.26/0.30 (half-hides from two streams on), INT dense
+   0.74/0.77/0.73/0.71 (the INT pipe's own rate, see 3), FP16 0.59/0.37/0.15/0.26 (hides). **Rule N: an MMA holds (a) a per-port MMA
+   unit - MMAs of all streams serialize at 11.7 - (b) the port's FP32 pipe for its 16 clocks (the float accumulate) and (c) its own
+   stream's issue; partner INT, FP16 and memory work issues meanwhile.** `nstream-sim --mma-unit 11.7 --mma-issue 11.7 --mma-fp32 11.7
+   --mma-pipe -1`: 7.6/7.9/9.4/8.7% mean |err| on the mmx2 rows (port hold 7.6/10.6/17.0/15.7). The FP32 hold is the full 16 clocks
+   (5.85 breaks the f-rows by 11-24%); the FP16 pipe is NOT held (h64 at 3/port 166.6 measured, 179 sim free, 209 held). Scores with
+   rule N and no fitted constant: skinny 3/port 8.0% (the 10-31 fit `--mma-fp32 8 --mma-fp32-h 6` 9.2%), FA nsg8 2/port +3.4% (port
+   hold +26%), tll/tlm 8/8/13/12%. Skinny 1/port 17.9% and FA nsg4 +15.7% are the one-stream exposure item: `--tld-lat 20` puts both
+   FA bodies within 1% (+0.5/+0.8) but breaks the tll probes (20-23%) whose latency table it contradicts - the pointer-chase L probe stands.
+2. **Memory ops under the MMAs (`mmx3_*`: 4 MMAs + N tile loads / tile stores / 2-byte stores / device loads with FP32-add consumers).**
+   Per op at 1sg/2/3/4 per port: tile load 3.4-5.1 / 1.7-2.4 / 1.1-1.6 / 1.0-1.6 (at 3-4/port the core-wide tgmem unit is 78-81% busy:
+   tile loads cost the unit, 0.9-1.0 each), tile store 2.7-3.5 / 0.8-1.6 / 0.6-0.9 / 0.6-1.0 (one slot, not hidden), 2-byte store
+   1.8-1.9 / 0.7-0.8 / 0.5 / 0.4 (below a slot: half-hides), device load ~0.45 after its address add (half-hides). The strong 'memory
+   issue is free under the hold' form is refuted. The unit saturates at **0.66 ns per 2-byte store** (s32 at 3-4/port), the sim had 1.2
+   (fixed in TGM); TST16 3.9 is also too high (the S rows -8..-19% at 2-4/port).
+3. **Heterogeneous streams (`mmxh_X`: (sg & 4) == 0 runs four MMAs, the rest a filler-only loop; `mmxo_X` filler-only everywhere).**
+   Two findings. **The simdgroup -> port placement is a per-dispatch state**, not port = sg % 4: single dispatches (`--reps 1`) are
+   bimodal, mmxh_H 509 us in 4 of 20 / 806 in 16, the (sg & 2) split 583 in 4 of 20, the (sg & 1) split never fast - under a fixed
+   sg % 4 at most one split could be the one-plus-one placement. The slow mode (97-98 ns/iteration) is exactly two MMA streams sharing
+   a port. bench's min-of-reps hides this; sample single dispatches for any heterogeneous kernel (the mix matrix's (sg & 4) rule holds
+   only often). **The fast modes settle the hold**: MMA stream + INT stream on one port 64 ns (alone 57.7 and 55.6: 83% of the INT
+   issue hides under the partner's MMAs), + FP16 stream 62 (90%), + FP32 fma stream 89.5 = 58 + 31 (blocked for the MMAs' 47 ns,
+   only the 11 ns loop gap left) - rule N. Filler-only streams at 1/2/3/4 per port: FP32 48.8/88.7/129.3/169.9 and FP16 identical =
+   one instruction per 0.63-0.65 ns per port, **FP16 does not dual-issue** (the 10-31 '0.39 ns per FP16 at 2/port' was FP16 hiding
+   under MMAs); INT xor/shift/add chains 55.6/96.5/138.6/181.4 = 1.07 -> 0.87 ns per op: **the INT pipe runs one op per ~1.35 clocks
+   with four streams**; the sim prices that stream 46/73/107/144 (-20..-25%), `--int-cost 0.87` recovers 15 ns of it.
+4. **In situ, from the deletion ladder already measured** (arm 4 = no MMA, +48 FP16 adds, q3_K at the ceiling): hardware -12.1%, sim
+   rule N -38.5% (full 1185, MMAs free 698 + 31). **The simulator matches the full skinny tile by two cancelling errors**: the MMAs'
+   exposure too large, the dequant body (INT chains, converts) 25% too cheap - the same INT under-pricing as the INT-only stream. Grid
+   (mma-issue x mma-fp32 x int-cost x xu, table in mmxh-probe.txt): halving the FP32 hold puts the MMA share right (-14%) but the
+   mmx2 f-rows refute it; the skinny tiles' FP32-class ops are OTHER opcodes (q4_K 2276 x32 + 1038 x8 + 3312/3313, q3_K 3328 x32,
+   q4_0 FP16 798/884) that were never probed under an MMA.
+
+What this leaves, in order: (i) **FP32-class opcodes under an MMA** - mmx2-style fillers compiled to 2276/3328/1038 (the K-quant scale
+arithmetic): if those are not blocked, the skinny MMA share and the full tile both land without a fitted constant; (ii) **INT chain
+calibration at 2-4 streams** by opcode (17165/17880/11082 at 0.87-0.93 vs the table's 0.72-0.9), the dequant body's price; (iii) the
+pointer-chase L and the one-stream exposure (both FA bodies within 1% with L 20); (iv) the placement mechanism (what decides a
+dispatch's sg -> port map; homogeneous kernels are immune, heterogeneous phases inside one kernel are not). Scorers:
+`probe-rule-score.py --probes mmx2,mmx3,tll,tlm --fa`, `skinny-rule-score.py`; sim knobs `--mma-unit --mma-pipe -1 --int-cost
+--port-slot-fp16`. The pick's FA chunk composition (378 MMAs x 11.7 on the unit + one instruction per clock) is unchanged by all of
+this: its MMAs serialize on the unit either way and its non-MMA work is FP32/INT in a two-stream mix the rule N sim prices at +3.4%.
+
 ## Log
+- 2026-11-01 night: the MMA port hold taken apart (exp/fa-decode-model): the hold is refuted - an MMA holds a per-port MMA unit,
+  the FP32 pipe and its own stream (rule N: --mma-unit 11.7 --mma-issue 11.7 --mma-fp32 11.7 --mma-pipe -1), partner INT/FP16/memory
+  issue meanwhile; skinny 3/port 8.0% with no fitted constant, FA nsg8 +3.4%; memory ops cost the tgmem unit (2-byte store 0.66);
+  sg -> port placement is a per-dispatch state (heterogeneous probes bimodal); FP16 does not dual-issue; INT pipe ~1.35 clocks/op;
+  in situ the sim's full-tile match is MMA-exposure-too-large x dequant-too-cheap cancelling (arm 4: -12% hw, -38% sim). Section above.
 - 2026-11-01 evening: the one-per-port residual taken apart (exp/fa-decode-model): the stream priced with the body intact
   (GGML_METAL_PROBE_RES=1: 5.5% at 2/port, 12.9% at 1/port = 7.5 / 13 ns per load; the pick's 'within 1%' was two errors
-  cancelling); probes: tile-load latency ~47 to any consumer, an MMA holds the PORT's issue for 16 clocks (fillers of either
-  stream add), store forwarding (a store does not wait for its data at issue), FP16 dual-issues across streams; the 2/port body
+  cancelling); probes: tile-load latency ~47 to any consumer, ~~an MMA holds the PORT's issue for 16 clocks (fillers of either
+  stream add)~~ (REFUTED the same night at 3-4 per port: MMA unit + FP32 pipe + own stream), store forwarding (a store does not wait
+  for its data at issue), ~~FP16 dual-issues across streams~~ (REFUTED: FP16 hiding under MMAs); the 2/port body
   = MMA holds + one instruction per clock with no exposed wait, the 1/port body carries 2.0 us of exposed waits; store-fwd puts
   the 1/port body within 0.4% under the old MMA pricing; the probe-true hold is not a drop-in (skinny 3/port +24%, the other
   unit rules were calibrated around the old MMA price); barriers cost 0% at 1/port with the stream resident. Profile: the profiler charges a wait to the NEXT instruction (--shift 1); shifted, the hardware exposes

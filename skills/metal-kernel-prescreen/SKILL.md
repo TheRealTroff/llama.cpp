@@ -682,3 +682,27 @@ in their inputs; consume whole values; read the histogram.
   128-key window (one AND added) and priced the stream at 5.5% / 12.9% where the no-stream arm had folded 100 MMAs away with it.
 - zsh does not word-split `$VAR` in a command line: run multi-argument loops under `bash -c` or `bash <<'BASH'`; macOS bash has no
   associative arrays (`declare -A`) - use python for tables.
+
+## Heterogeneous-stream and residency probes, learned 2026-11-01 night (the MMA port-hold ladder)
+
+- **Run every unit rule at 3 and 4 per port before believing it.** The 'MMA holds the port' rule fit 1 and 2 per port and failed by
+  filler class at 3-4 (`--threads 384 / 512` on the one-TG-per-core bench geometry). A rule that fits only the residencies it was fit
+  at is a fit, not a mechanism.
+- **Do the desk check before the probe**: counts x unit costs x streams against the measured ladder says whether the contradiction is
+  in the hardware or only in the simulator (here: four of six skinny tiles beat the strict sum, so the hardware).
+- **Heterogeneous kernels are bimodal across dispatches.** The simdgroup -> port placement is a per-dispatch state; the (sg & 4) split
+  gives one-plus-one per port in only some dispatches (4 of 20). bench reports min-of-reps, which lands on either mode: sample single
+  dispatches (`--reps 1 --n N,N`, 20 times) and read the modes. The fast mode is the overlap measurement, the slow mode is 'two MMA
+  streams on one port'. Homogeneous probes are immune; a real kernel with heterogeneous phases across simdgroups is not.
+- **Class-neutral consumers**: consume probe loads with FP32 adds (one issue slot each at every residency, never hidden under an MMA),
+  never with half->float converts (the core-wide convert unit saturates at 12-16 streams).
+- **Fixed per-slot addresses for memory fillers.** `((i + k) & 7)` rings let the compiler merge loads k and k+8 (16 requested, 9 kept);
+  `fr + k * 64` with a 16-slot ring per `(sg % 6)` region (6 x 4 KB fits the 26208 B smem) keeps every load. mir-check every time.
+- **An INT-only stream is the INT pipe's rate, an MMA + INT differential is not**: dense INT beside MMAs read 0.72-0.77 per op because
+  part of it hid under the MMAs; INT-only streams at 2-4 per port issue one op per 0.87-0.93 ns. Price pipes from single-class streams.
+- **FP16 does not dual-issue**: FP16-only and FP32-only streams are identical (one instruction per 0.63-0.65 ns per port at 2-4
+  streams); a sub-slot FP16 reading beside MMAs is FP16 hiding under the MMA, not a second issue slot.
+- **Use the deletion ladder as the in-situ check of a rule**: the sim's full-tile error can be small while its deletion delta is 3x the
+  measured one (arm 4: -12% hw, -38% sim) - cancelling errors. Score deletion ratios, not only totals.
+- `MIR_CHECK_DIR=... rm -rf` before a partial re-check deletes the other probes' MIR; re-run mir-check for the whole family or never rm.
+- zsh again: `$K` with a space-separated kernel list is one argument; `bash -c` or a heredoc.

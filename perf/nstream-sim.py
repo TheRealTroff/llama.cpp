@@ -53,7 +53,10 @@ ap.add_argument('--tld-lat', type=float, default=0.0, help='sensitivity: tile-lo
 ap.add_argument('--mma-lat', type=float, default=0.0, help='sensitivity: MMA result latency in ns instead of the table (11.7)')
 ap.add_argument('--mma-issue', type=float, default=0.0, help='candidate rule (2026-11-01 evening, tlm/tll probes): an MMA holds its OWN simdgroup\'s issue for this many ns (the stream issues nothing else for 16 clocks = 11.7), so k loads issued m MMAs ahead of their consumer get m x 11.7 ns of cover; 0 = the port slot only')
 ap.add_argument('--mma-pipe', type=float, default=0.0, help='override: ns an MMA occupies its port\'s MMA pipe (the table\'s port cost otherwise; measured 12.5 per MMA per port at two streams, tlm_k8_m4 2/port)')
-ap.add_argument('--mma-port-hold', type=float, default=0.0, help='candidate rule (2026-11-01 evening, mmx2 probes): an MMA holds its PORT\'s issue for this many ns (16 clocks = 11.7): no stream on that port issues anything meanwhile (FP32 and INT fillers of the partner stream add in full at 2/port: f64 176 = 8 x 11.7 + 128 x 0.64, i64 394 = 93.6 + 384 x 0.78)')
+ap.add_argument('--mma-unit', type=float, default=0.0, help='candidate rule (2026-11-01 night, mmx2 at 1-4 per port): MMAs serialize on a per-port MMA unit for this many ns (11.7) that is NOT the FP16 pipe; with it --mma-pipe sets the FP16 pipe occupancy (-1 = none) and --mma-issue holds the stream from the moment the unit takes the MMA, not from issue')
+ap.add_argument('--port-slot-fp16', type=float, default=0.0, help='port issue slot for FP16-pipe instructions (not MMAs) when it differs from --port-slot (packed FP16 issues two per clock per port across streams: 0.333 with --port-slot 0.65)')
+ap.add_argument('--int-cost', type=float, default=0.0, help='override the INT-class pipe cost (table 0.72): INT-only streams at 2-4 per port issue one op per 0.87-0.93 ns (mmxo_I, 2026-11-01 night), FP32/FP16 one per 0.63-0.65')
+ap.add_argument('--mma-port-hold', type=float, default=0.0, help='REFUTED 2026-11-01 night (mmx2 at 3-4 per port, mmxh heterogeneous streams): kept for scoring. The 11-01 evening reading - an MMA holds its PORT\'s issue 16 clocks - came from dense INT rows that are the INT pipe\'s own rate. Use --mma-unit 11.7 --mma-issue 11.7 --mma-fp32 11.7 --mma-pipe -1 (rule N).')
 ap.add_argument('--top-waits', type=int, default=0, help='print the N hot-loop sites with the largest operand wait per sg-iter (consumer, its waited-on producer)')
 ap.add_argument('--store-fwd', action='store_true', help='candidate rule (2026-11-01 evening): a store (spill store, threadgroup store, device store) does not wait for its data operand at issue - it is queued and completes when the operand arrives (the nsg 4 FA body loads a Q^T tile and spills it in the next instruction at 21 sites: the sim exposed 36 ns each, the profiler charges spill stores 39 ns per chunk in total)')
 ap.add_argument('--dump-waits', default='', help='write the per-site operand wait (ns per sg-iter, keyed by hot-loop pc) of the last N to this json, for a join against the profiler\'s per-site stall')
@@ -63,7 +66,7 @@ T = json.load(open(a.table)); LAT_OP = {int(k): v for k, v in T['opcodes'].items
 DEFAULT_LAT = {'FP32': 1.7, 'FP16': 1.6, 'INT': 1.8, 'CVT': 2.5, 'BFE': 2.0, 'SHF': 2.0, 'MMA': 11.7, 'BFEI': 2.0, 'CLD': 25.0, 'TLD': MEM['tg_load'], 'TST2': MEM['tg_store_to_load'] - MEM['tg_load'], 'TST16': MEM['tg_store_to_load'] - MEM['tg_load'], 'DST': 1.0, 'DLD': MEM['device_l1'], 'SPL_LD': 8.5, 'SPL_ST': 1.0, 'NONE': 1.0}
 OWN = {'TST2': 3.3, 'TST16': 11.7, 'CVT': 1.4, 'BFE': 1.3, 'MMA': 11.7 if a.mma_queue == 0 else 0.0}   # one simdgroup's own spacing per kind
 XU = {'CVT', 'BFE'}   # the core-wide unit
-TGM = {'TLD': 0.9, 'TST16': 3.9, 'TST2': 1.2}   # core-wide threadgroup-memory costs when --tgmem-core
+TGM = {'TLD': 0.9, 'TST16': 3.9, 'TST2': 0.66}   # core-wide threadgroup-memory costs when --tgmem-core (TST2 1.2 -> 0.66: mmx3_s32 at 3-4 per port saturates the unit at 0.66 ns per 2-byte store, 2026-11-01 night)
 stream_lat = MEM['device_l1'] if a.loads == 'cached' else float(a.loads)
 body = pipes.hot_body(json.load(open(a.join))['instructions'])
 P = []
@@ -85,7 +88,8 @@ for i in body:
         mw = re.search(r'load \(([^)]*)\)', i['text']); width = mw.group(1) if mw else ''
     if sub == 'TLD' and a.tld_lat > 0: lat = a.tld_lat
     if sub == 'MMA' and a.mma_lat > 0: lat = a.mma_lat
-    if sub == 'MMA' and a.mma_pipe > 0: cost = a.mma_pipe
+    if sub == 'MMA' and a.mma_pipe != 0: cost = max(a.mma_pipe, 0.0)
+    if sub == 'INT' and a.int_cost > 0: cost = a.int_cost
     P.append(dict(d=d, u=u, sub=sub, pipe=pipe, cost=cost, lat=lat, act=act, op=i['op'], base=base, off=off, width=(width if sub == 'DLD' else '')))
 WPC = Counter(); WPROD = {}
 def run(N):
@@ -99,6 +103,7 @@ def run(N):
         for s in st:
             if s['it'] >= a.iters: continue
             p = P[s['pc']]
+            mma_ps = 0.0
             t = max(s['last'] + a.issue, (0.0 if (a.store_fwd and p['sub'] in ('SPL_ST', 'TST2', 'TST16', 'DST')) else max([s['ready'].get(c, 0.0) for c in p['u']] + [0.0])), s['own'][p['sub']])
             if p['sub'] == 'TLD' and s['tst'] and not a.no_tst_wait: t = max(t, max(s['tst']))
             if a.tg and p['op'] == 466:
@@ -146,10 +151,12 @@ def run(N):
             start = max(start, tgm_free); tgm_free = start + TGM[p['sub']]; busy['TGMEM(core)'] += TGM[p['sub']]; done_t = start + lat
         elif p['sub'] == 'MMA' and a.mma_queue > 0:
             key = (port, p['pipe']); pipe_start = max(pipe_free[key], start)
+            if a.mma_unit > 0: pipe_start = max(pipe_start, pipe_free[(port, 'MMA')])
             hold = a.mma_fp32 if p['op'] in (2884, 2868, 2864) else a.mma_fp32_h
             if hold > 0: pipe_start = max(pipe_start, pipe_free[(port, 'FP32')]); pipe_free[(port, 'FP32')] = pipe_start + hold; busy['FP32'] += hold
             if a.mma_xu > 0: pipe_start = max(pipe_start, xu_free); xu_free = pipe_start + a.mma_xu; busy['XU(core)'] += a.mma_xu
             pipe_free[key] = pipe_start + p['cost']; busy[p['pipe']] += p['cost']
+            if a.mma_unit > 0: pipe_free[(port, 'MMA')] = pipe_start + a.mma_unit; busy['MMA(unit)'] += a.mma_unit; mma_ps = pipe_start
             done_t = pipe_start + lat
         elif p['cost'] > 0:
             key = (port, p['pipe']); start = max(start, pipe_free[key]); pipe_free[key] = start + p['cost']; busy[p['pipe']] += p['cost']; done_t = start + lat
@@ -159,9 +166,9 @@ def run(N):
         if p['sub'] == 'TLD' and s['tst'] and not a.no_tst_wait: ready_ops = max(ready_ops, max(s['tst']))
         if a.store_fwd and p['sub'] in ('SPL_ST', 'TST2', 'TST16', 'DST'): ready_ops = 0.0
         s['w_op'] += max(0.0, ready_ops - (s['last'] + a.issue)); s['w_res'] += start - max(t, s['last'] + a.issue); s['w_own'] += max(0.0, t - max(ready_ops, s['last'] + a.issue))
-        port_free[port] = start + a.port_slot; s['last'] = start
-        if p['sub'] == 'MMA' and a.mma_issue > 0: s['last'] = start + a.mma_issue - a.issue   # the MMA holds this stream's issue
-        if p['sub'] == 'MMA' and a.mma_port_hold > 0: port_free[port] = start + a.mma_port_hold   # the MMA holds the port's issue
+        port_free[port] = start + (a.port_slot_fp16 if (a.port_slot_fp16 > 0 and p['pipe'] == 'FP16' and p['sub'] != 'MMA') else a.port_slot); s['last'] = start
+        if p['sub'] == 'MMA' and a.mma_issue > 0: s['last'] = (mma_ps if a.mma_unit > 0 else start) + a.mma_issue - a.issue   # the MMA holds this stream's issue (from the unit's start under --mma-unit)
+        if p['sub'] == 'MMA' and a.mma_port_hold > 0: port_free[port] = (mma_ps if a.mma_unit > 0 else start) + a.mma_port_hold   # the MMA holds the port's issue (from the unit's start under --mma-unit)
         if p['sub'] in OWN and OWN[p['sub']] > 0: s['own'][p['sub']] = start + OWN[p['sub']]
         if (a.batch_lines or a.batch_addr) and p['sub'] == 'DLD':
             if s.get('line_ready') is None: s['line_ready'] = done_t   # the miss that opened the lines
