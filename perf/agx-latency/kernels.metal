@@ -1862,3 +1862,60 @@ MMXH(I, , ) MMXH(F, , ) MMXH(H, , ) MMXH(T, MMXH_DECL_T, o[t] += facc;)
 // mmx_f0 at two per port (97) whatever the hold rule; if the kernel time is bimodal across dispatches for every mask, the mapping is dynamic.
 #define MMXHM(X, M) MMX_SIG(mmxh_##X##_m##M) { FILL_TG(sm) MMX_HEAD if (sg & M) { for (uint i = 0; i < n; ++i) { MMXH_FILL_##X } } else { for (uint i = 0; i < n; ++i) { MMX_MMA4 } } MMX_TAIL }
 MMXHM(I, 1) MMXHM(I, 2) MMXHM(H, 1) MMXHM(H, 2)
+
+// ---- is INT slower than float? (2026-11-01 night, owner). Independent single-op streams: a ring of 8 accumulators where each step does
+// a_k = a_k OP a_{k+1} (one op per chain per step, the only dependency is the previous step), 16 steps per iteration = 128 ops; no MMAs.
+// rng_ia: uint add, rng_ix: uint xor, rng_is: uint (a >> 1) ^ b (two ops: 256 per iteration), rng_fa: float add, rng_fm: float fma, rng_ha: half add.
+#define RNG_SIG(NAME) kernel void NAME(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]])
+#define RNG_U8 uint a0 = d[t], a1 = d[t+1], a2 = d[t+2], a3 = d[t+3], a4 = d[t+4], a5 = d[t+5], a6 = d[t+6], a7 = d[t+7];
+#define RNG_F8 float a0 = float(d[t] & 7), a1 = float(d[t+1] & 7), a2 = float(d[t+2] & 7), a3 = float(d[t+3] & 7), a4 = float(d[t+4] & 7), a5 = float(d[t+5] & 7), a6 = float(d[t+6] & 7), a7 = float(d[t+7] & 7), fb = float(d[t+8] & 1) * 1e-3f;
+#define RNG_H8 half a0 = half(d[t] & 7), a1 = half(d[t+1] & 7), a2 = half(d[t+2] & 7), a3 = half(d[t+3] & 7), a4 = half(d[t+4] & 7), a5 = half(d[t+5] & 7), a6 = half(d[t+6] & 7), a7 = half(d[t+7] & 7);
+#define RNG_STEP(OP) a0 = OP(a0, a1); a1 = OP(a1, a2); a2 = OP(a2, a3); a3 = OP(a3, a4); a4 = OP(a4, a5); a5 = OP(a5, a6); a6 = OP(a6, a7); a7 = OP(a7, a0);
+#define RNG_16(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP)
+#define OP_IA(x, y) ((x) + (y))
+#define OP_IX(x, y) ((x) ^ (y))
+#define OP_IS(x, y) (((x) >> 1) ^ (y))
+#define OP_FA(x, y) ((x) + (y))
+#define OP_FM(x, y) fma((x), (y), fb)
+#define OP_HA(x, y) ((x) + (y))
+#define RNG(NAME, DECL, OP, TAIL) RNG_SIG(NAME) { DECL for (uint i = 0; i < n; ++i) { RNG_16(OP) } TAIL }
+RNG(rng_ia, RNG_U8, OP_IA, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_ix, RNG_U8, OP_IX, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_is, RNG_U8, OP_IS, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_fa, RNG_F8, OP_FA, o[t] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;)
+RNG(rng_fm, RNG_F8, OP_FM, o[t] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;)
+RNG(rng_ha, RNG_H8, OP_HA, o[t] = float(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7);)
+
+// ---- which INT-class ops are CORE-WIDE? (2026-11-01 night). rng_is showed the immediate bfe/shift 17165 at one per clock for the whole core
+// (1 sg 211 ns, one per port 358, two per port 688: 4x and 8x the per-stream work). Rings as above with other ops: rng_sl = (a << 3) ^ b,
+// rng_sr = (a >> (b & 7)) ^ b (register shift), rng_cv = a + uint(float(b) * 0.5f) (int->float, fmul, float->int, add), rng_bf = extract_bits(a, 4, 8) ^ b.
+#define OP_SL(x, y) (((x) << 3) ^ (y))
+#define OP_SR(x, y) (((x) >> ((y) & 7u)) ^ (y))
+#define OP_CV(x, y) ((x) + uint(float(y) * 0.5f))
+#define OP_BF(x, y) (extract_bits((x), 4, 8) ^ (y))
+RNG(rng_sl, RNG_U8, OP_SL, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_sr, RNG_U8, OP_SR, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_cv, RNG_U8, OP_CV, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_bf, RNG_U8, OP_BF, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+
+// ---- the skinny tiles' FP32-class ops under an MMA (2026-11-01 night, owner: "probe the skinny"). q4_K dequant per element:
+// half(dl * float(q & mask) - ml) (the k-step's 32 x op 2276 + converts); q3_K: half(d * (float(q & 7) - 4)) (32 x op 3328). Fillers: 4 chains,
+// u_k += uk (per-port INT add), the expression, results accumulated in a half4 (one packed FP16 add per rep). mmxo_Q*: filler loop alone;
+// mmxh_Q*: MMA stream + filler stream per port (sample single dispatches, the fast mode is the measurement); mmx2_q*: 4 MMAs + fillers in-stream.
+// Forecast (frozen): if these ops are blocked by the MMA like FP32 fma (mmxh_F: 89.5 = 58 + 31), mmxh_Q fast mode = 58 + (mmxo_Q at 1/port - 11);
+// if not blocked, max(58, mmxo_Q) + a few ns.
+#define MMXQ_HEAD float dl = float(d[t+2] & 1) * 0.5f + 0.25f, ml = float(d[t+3] & 1) * 0.125f; half4 hs = half4(0.0h); uint uq = d[t+9] | 1u;
+#define MMXQ_TAIL o[t] += float(hs.x + hs.y + hs.z + hs.w);
+#define MMXQ_STEP u0 += uq; u1 += uq; u2 += uq; u3 += uq; hs += half4(half(dl * float(u0 & 15u) - ml), half(dl * float(u1 & 15u) - ml), half(dl * float(u2 & 15u) - ml), half(dl * float(u3 & 15u) - ml));
+#define MMXQ3_STEP u0 += uq; u1 += uq; u2 += uq; u3 += uq; hs += half4(half(dl * (float(u0 & 7u) - 4.0f)), half(dl * (float(u1 & 7u) - 4.0f)), half(dl * (float(u2 & 7u) - 4.0f)), half(dl * (float(u3 & 7u) - 4.0f)));
+#define MMXH_FILL_Q MMX_R16(MMXQ_STEP)
+#define MMXH_FILL_Q3 MMX_R16(MMXQ3_STEP)
+MMXH(Q, MMXQ_HEAD, MMXQ_TAIL) MMXH(Q3, MMXQ_HEAD, MMXQ_TAIL)
+MMX_SIG(mmx2_q16) { MMX_HEAD MMXQ_HEAD for (uint i = 0; i < n; ++i) { MMX_MMA4 MMX_R16(MMXQ_STEP) } MMX_TAIL MMXQ_TAIL }
+MMX_SIG(mmx2_q3_16) { MMX_HEAD MMXQ_HEAD for (uint i = 0; i < n; ++i) { MMX_MMA4 MMX_R16(MMXQ3_STEP) } MMX_TAIL MMXQ_TAIL }
+
+// lighter heterogeneous form (the 16-step Q filler alone is as slow as two MMA streams, so the placement modes coincide): 8 steps.
+#define MMX_R8(X) X X
+#define MMXH_FILL_Q8 MMX_R8(MMXQ_STEP)
+#define MMXH_FILL_Q38 MMX_R8(MMXQ3_STEP)
+MMXH(Q8, MMXQ_HEAD, MMXQ_TAIL) MMXH(Q38, MMXQ_HEAD, MMXQ_TAIL)

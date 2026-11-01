@@ -56,6 +56,8 @@ ap.add_argument('--mma-pipe', type=float, default=0.0, help='override: ns an MMA
 ap.add_argument('--mma-unit', type=float, default=0.0, help='candidate rule (2026-11-01 night, mmx2 at 1-4 per port): MMAs serialize on a per-port MMA unit for this many ns (11.7) that is NOT the FP16 pipe; with it --mma-pipe sets the FP16 pipe occupancy (-1 = none) and --mma-issue holds the stream from the moment the unit takes the MMA, not from issue')
 ap.add_argument('--port-slot-fp16', type=float, default=0.0, help='port issue slot for FP16-pipe instructions (not MMAs) when it differs from --port-slot (packed FP16 issues two per clock per port across streams: 0.333 with --port-slot 0.65)')
 ap.add_argument('--int-cost', type=float, default=0.0, help='override the INT-class pipe cost (table 0.72): INT-only streams at 2-4 per port issue one op per 0.87-0.93 ns (mmxo_I, 2026-11-01 night), FP32/FP16 one per 0.63-0.65')
+ap.add_argument('--free-ops', default='', help='comma-separated opcodes to move off the FP32 pipe onto a per-port pipe the MMA does not hold (hypothesis test: 2276/3328, the skinny dequant arithmetic)')
+ap.add_argument('--fp32-queue', action='store_true', help='hypothesis (2026-11-01 night): an FP32 op whose pipe is held by an MMA is QUEUED - its stream keeps issuing, the op completes when the pipe frees (dependent FP32 chains still stall on the result: mmx2 f-rows, mmxh_F); only consumers wait')
 ap.add_argument('--mma-port-hold', type=float, default=0.0, help='REFUTED 2026-11-01 night (mmx2 at 3-4 per port, mmxh heterogeneous streams): kept for scoring. The 11-01 evening reading - an MMA holds its PORT\'s issue 16 clocks - came from dense INT rows that are the INT pipe\'s own rate. Use --mma-unit 11.7 --mma-issue 11.7 --mma-fp32 11.7 --mma-pipe -1 (rule N).')
 ap.add_argument('--top-waits', type=int, default=0, help='print the N hot-loop sites with the largest operand wait per sg-iter (consumer, its waited-on producer)')
 ap.add_argument('--store-fwd', action='store_true', help='candidate rule (2026-11-01 evening): a store (spill store, threadgroup store, device store) does not wait for its data operand at issue - it is queued and completes when the operand arrives (the nsg 4 FA body loads a Q^T tile and spills it in the next instruction at 21 sites: the sim exposed 36 ns each, the profiler charges spill stores 39 ns per chunk in total)')
@@ -65,7 +67,7 @@ a = ap.parse_args()
 T = json.load(open(a.table)); LAT_OP = {int(k): v for k, v in T['opcodes'].items()}; MEM = T['memory']
 DEFAULT_LAT = {'FP32': 1.7, 'FP16': 1.6, 'INT': 1.8, 'CVT': 2.5, 'BFE': 2.0, 'SHF': 2.0, 'MMA': 11.7, 'BFEI': 2.0, 'CLD': 25.0, 'TLD': MEM['tg_load'], 'TST2': MEM['tg_store_to_load'] - MEM['tg_load'], 'TST16': MEM['tg_store_to_load'] - MEM['tg_load'], 'DST': 1.0, 'DLD': MEM['device_l1'], 'SPL_LD': 8.5, 'SPL_ST': 1.0, 'NONE': 1.0}
 OWN = {'TST2': 3.3, 'TST16': 11.7, 'CVT': 1.4, 'BFE': 1.3, 'MMA': 11.7 if a.mma_queue == 0 else 0.0}   # one simdgroup's own spacing per kind
-XU = {'CVT', 'BFE'}   # the core-wide unit
+XU = {'CVT', 'BFEI'}   # the core-wide unit: converts AND the immediate bit-field extract 17165 (rng_cv / rng_bf / rng_is rings 2026-11-01 night: one per clock for the whole core); the register bfe 17166 and the shifts scale per port
 TGM = {'TLD': 0.9, 'TST16': 3.9, 'TST2': 0.66}   # core-wide threadgroup-memory costs when --tgmem-core (TST2 1.2 -> 0.66: mmx3_s32 at 3-4 per port saturates the unit at 0.66 ns per 2-byte store, 2026-11-01 night)
 stream_lat = MEM['device_l1'] if a.loads == 'cached' else float(a.loads)
 body = pipes.hot_body(json.load(open(a.join))['instructions'])
@@ -90,6 +92,7 @@ for i in body:
     if sub == 'MMA' and a.mma_lat > 0: lat = a.mma_lat
     if sub == 'MMA' and a.mma_pipe != 0: cost = max(a.mma_pipe, 0.0)
     if sub == 'INT' and a.int_cost > 0: cost = a.int_cost
+    if a.free_ops and str(i['op']) in a.free_ops.split(','): pipe = 'FP32X'
     P.append(dict(d=d, u=u, sub=sub, pipe=pipe, cost=cost, lat=lat, act=act, op=i['op'], base=base, off=off, width=(width if sub == 'DLD' else '')))
 WPC = Counter(); WPROD = {}
 def run(N):
@@ -158,6 +161,8 @@ def run(N):
             pipe_free[key] = pipe_start + p['cost']; busy[p['pipe']] += p['cost']
             if a.mma_unit > 0: pipe_free[(port, 'MMA')] = pipe_start + a.mma_unit; busy['MMA(unit)'] += a.mma_unit; mma_ps = pipe_start
             done_t = pipe_start + lat
+        elif p['cost'] > 0 and a.fp32_queue and p['pipe'] == 'FP32':
+            key = (port, p['pipe']); ps = max(start, pipe_free[key]); pipe_free[key] = ps + p['cost']; busy[p['pipe']] += p['cost']; done_t = ps + lat   # queued: the stream does not wait for the pipe
         elif p['cost'] > 0:
             key = (port, p['pipe']); start = max(start, pipe_free[key]); pipe_free[key] = start + p['cost']; busy[p['pipe']] += p['cost']; done_t = start + lat
         else: done_t = start + lat

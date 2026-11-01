@@ -1450,7 +1450,40 @@ dispatch's sg -> port map; homogeneous kernels are immune, heterogeneous phases 
 --port-slot-fp16`. The pick's FA chunk composition (378 MMAs x 11.7 on the unit + one instruction per clock) is unchanged by all of
 this: its MMAs serialize on the unit either way and its non-MMA work is FP32/INT in a two-stream mix the rule N sim prices at +3.4%.
 
+**INT vs float, the core-wide extract unit, and the queued-FP32 rule (2026-11-01 late night, owner: "Probe the skinny, but first: int is
+slower than float?"; results `rng-probe.txt`, `mmxq-probe.txt`).** Three results.
+
+1. **INT is not slower than float.** Rings of 8 independent accumulators (one op per chain per step, 128 ops per iteration, `rng_*`): iadd
+   0.66-0.71 ns per op at 1-4 per port, fadd/fma/half-add/xor the same - one instruction per clock per port for every class. The slow ops are
+   the **immediate bit-field extract 17165 and the int<->float converts 12104/10225: one core-wide unit at one per clock for the whole core**
+   (1 sg 214 ns, one per port 358, two 689, four 1339 for 128 extracts per stream: 0.65 ns per extract summed over the core; converts the same
+   0.65). Shifts by immediate, the register shift 442 + bfe 17166 (~1.06 per op), adds and xors scale per port. The 'INT pipe at 1.35 clocks'
+   reading of the INT-only stream was its one extract in three saturating that unit at 16 streams. `nstream-sim` XU = {CVT, BFEI} (was {CVT, BFE}):
+   the INT-only stream 49/80/122/165 vs 55.6/96.5/138.6/181.4 measured. The skinny k-steps carry 34-36 converts plus 2-48 extracts: at 12 streams
+   that unit alone is 211-640 ns of the 887-1204 ns ceilings (q6_K 53%, q4_0 49%, q3_K 30%, iq4_xs 20%).
+2. **The skinny dequant's FP32-class ops under an MMA (`mmxo_Q*`, `mmxh_Q*`, `mmx2_q*`: the q4_K element expression = 16 x op 2276 + converts, the
+   q3_K one = 16 x 3328 + 16 x 1028).** Heterogeneous fast modes: MMA + Q8 stream 72.6 ns against 'blocked like fma' 85.7 and 'free' ~62; in-stream
+   at 2-4 per port the stall-form hold gives +14/+25%, moving the ops off the FP32 pipe -17/-23%. **Rule Q: the FP32 pipe is held for the MMA's 16
+   clocks, but an FP32 op whose pipe is held is QUEUED - the stream keeps issuing, only a consumer of the result waits** (`--fp32-queue`): mmx2_q16
+   +2/-7/-8%, mmx2_q3_16 +1/-2/-3%, the mmx2 fma rows 0-4% at 2-4 per port (dependent chains stall on the result either way), FA nsg8 +2.7%, mmx2
+   group 6.6/7.7/7.0/5.6%. The same shape as store forwarding: issue does not wait, the consumer does.
+3. **In situ the MMA coupling is now right and the body is exposed.** q3_K at the ceiling, no-MMA arm 4: hardware -12.1%, rule N+Q -15.0% (the stall
+   form said -38%). But the full skinny tiles at 3 per port now come out 12-28% too FAST (q3_K 858 vs 1106, q4_0 673 vs 887, q6_K 898 vs 1204):
+   **every earlier rule set's full-tile 'match' (8-9%) was the MMA over-coupling cancelling a dequant body priced ~25% too cheap** (the no-MMA body:
+   sim 730 vs hardware ~972 for q3_K). The body is the one open skinny item, and it is now cleanly separated from the MMA.
+
+Current rule set with no fitted constant (**rule N+Q**): `--mma-unit 11.7 --mma-issue 11.7 --mma-fp32 11.7 --mma-pipe -1 --fp32-queue`, XU = converts +
+immediate extracts at one per clock core-wide, tgmem 2-byte store 0.66. What this leaves: (i) **the dequant body at 3 per port** - 300 instructions
+per k-step per stream run at 1.08 ns each on hardware where no single unit the model knows saturates (port issue 60%, INT pipe 45%, tgmem 36%,
+convert/extract unit 34% for q3_K): the 10-31 harness skeleton (`skel_*`) and the 8-arm deletion ladder at the ceiling are the targets, and the
+shift 17168 (33 per q3_K k-step, class unknown: the probe's shift-by-immediate compiled to a multiply-add) is the first opcode to pin; (ii) the
+pointer-chase L for the one-stream rows; (iii) the placement mechanism.
+
 ## Log
+- 2026-11-01 late night: INT is not slower than float (rings: every class one per clock per port); the immediate bfe 17165 and the converts are ONE
+  core-wide unit (XU = {CVT, BFEI}); the skinny dequant FP32-class ops (2276/3328) under an MMA -> rule Q: the FP32 pipe is held but FP32 ops queue,
+  only consumers wait (--fp32-queue): mmx2 6.6/7.7/7.0/5.6%, FA +2.7%, in-situ arm 4 -15% vs -12% hw; the skinny full tiles now 12-28% too FAST =
+  the dequant body ~25% too cheap, exposed (every earlier 8-9% full-tile match was cancellation). Section above.
 - 2026-11-01 night: the MMA port hold taken apart (exp/fa-decode-model): the hold is refuted - an MMA holds a per-port MMA unit,
   the FP32 pipe and its own stream (rule N: --mma-unit 11.7 --mma-issue 11.7 --mma-fp32 11.7 --mma-pipe -1), partner INT/FP16/memory
   issue meanwhile; skinny 3/port 8.0% with no fitted constant, FA nsg8 +3.4%; memory ops cost the tgmem unit (2-byte store 0.66);

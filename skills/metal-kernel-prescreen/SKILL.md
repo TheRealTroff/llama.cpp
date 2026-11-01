@@ -706,3 +706,12 @@ in their inputs; consume whole values; read the histogram.
   measured one (arm 4: -12% hw, -38% sim) - cancelling errors. Score deletion ratios, not only totals.
 - `MIR_CHECK_DIR=... rm -rf` before a partial re-check deletes the other probes' MIR; re-run mir-check for the whole family or never rm.
 - zsh again: `$K` with a space-separated kernel list is one argument; `bash -c` or a heredoc.
+- **Core-wide vs per-port is one comparison**: time a single-class ring at 1 sg (`--tg 1 --threads 32`) and at one per port (`--tg 18 --threads 128`,
+  four streams per core). Equal = per port; 4x = a core-wide unit. Converts and the immediate bit-field extract 17165 are core-wide (one per clock
+  for the whole core); adds, xors, shifts, FP32, FP16 are per port at one per clock. Dense dequant bodies are bounded by that unit before the port.
+- **Rings of 8 independent accumulators** (`a_k = a_k OP a_{k+1}`) measure a class's issue rate without chain latency; xor rings fold (linear over
+  GF(2): 128 -> 75 kept), add rings do not. mir-check the count.
+- **Heterogeneous fillers must be light** (filler loop alone well under the MMA stream's 58 ns): a 16-step convert-heavy filler alone equals two
+  MMA streams, so the placement modes coincide and 20 dispatches say nothing. 8 steps separated them (fast mode 2 of 20).
+- **Pipe held vs stream stalled are different rules** (the store-forwarding shape again): dependent fma chains cannot tell them apart, mixed bodies
+  can. Test a hold rule on a body whose held-class ops are consumed late (`--fp32-queue`).
