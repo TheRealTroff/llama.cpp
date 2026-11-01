@@ -58,6 +58,13 @@ ap.add_argument('--port-slot-fp16', type=float, default=0.0, help='port issue sl
 ap.add_argument('--int-cost', type=float, default=0.0, help='override the INT-class pipe cost (table 0.72): INT-only streams at 2-4 per port issue one op per 0.87-0.93 ns (mmxo_I, 2026-11-01 night), FP32/FP16 one per 0.63-0.65')
 ap.add_argument('--free-ops', default='', help='comma-separated opcodes to move off the FP32 pipe onto a per-port pipe the MMA does not hold (hypothesis test: 2276/3328, the skinny dequant arithmetic)')
 ap.add_argument('--fp32-queue', action='store_true', help='hypothesis (2026-11-01 night): an FP32 op whose pipe is held by an MMA is QUEUED - its stream keeps issuing, the op completes when the pipe frees (dependent FP32 chains still stall on the result: mmx2 f-rows, mmxh_F); only consumers wait')
+ap.add_argument('--data-path', type=float, default=0.0, help='candidate unit (2026-11-02 small hours, dldw/tldo/mixo rings): ONE core-wide load path shared by device loads and threadgroup tile loads, costing this many ns per 128-B LINE touched (measured ~0.45: 2.1-2.4 lines per ns; the 4/8/16-B-stride rings cost 1/2/4 lines per load, a float 8x8 tile 2); lines = max(1, 32 lanes x MIR width / 128) assuming contiguous lanes; a load completes no earlier than its turn')
+ap.add_argument('--store-path', type=float, default=0.0, help='candidate unit (2026-11-02 small hours, tsts16/tstv16/mixS8 rings): a core-wide STORE line path, this many ns per 128-B line touched (measured ~0.32: 3.1 lines per ns), separate from the load path and the convert unit')
+ap.add_argument('--tst2-lines', type=int, default=1, help='lines touched by a 2-byte threadgroup store (the skinny B staging: lane stride 16 B = 4)')
+ap.add_argument('--tst16-lines', type=int, default=4, help='lines touched by a 16-byte-per-lane threadgroup store (the skinny A staging: lane stride 64 B = 16; contiguous = 4)')
+ap.add_argument('--xu-tld', type=float, default=0.0, help='candidate (mixLC ring: tile loads and converts add 70%% of the way to their sum): a tile load also occupies the core-wide convert unit for this many ns')
+ap.add_argument('--store-block', type=int, default=-1, help='with --store-path: the store line path back-pressures ISSUE - a store cannot issue while more than this many lines are queued ahead of it on the path (-1 = unbounded queue: stores never block, the path only delays completion nobody waits for)')
+ap.add_argument('--xu-ops', default='', help='comma-separated opcodes to route through the core-wide convert/extract unit in addition to CVT/BFEI (hypothesis test: 17168, the unclassed 16-bit extract, 33 per q3_K k-step)')
 ap.add_argument('--mma-port-hold', type=float, default=0.0, help='REFUTED 2026-11-01 night (mmx2 at 3-4 per port, mmxh heterogeneous streams): kept for scoring. The 11-01 evening reading - an MMA holds its PORT\'s issue 16 clocks - came from dense INT rows that are the INT pipe\'s own rate. Use --mma-unit 11.7 --mma-issue 11.7 --mma-fp32 11.7 --mma-pipe -1 (rule N).')
 ap.add_argument('--top-waits', type=int, default=0, help='print the N hot-loop sites with the largest operand wait per sg-iter (consumer, its waited-on producer)')
 ap.add_argument('--store-fwd', action='store_true', help='candidate rule (2026-11-01 evening): a store (spill store, threadgroup store, device store) does not wait for its data operand at issue - it is queued and completes when the operand arrives (the nsg 4 FA body loads a Q^T tile and spills it in the next instruction at 21 sites: the sim exposed 36 ns each, the profiler charges spill stores 39 ns per chunk in total)')
@@ -78,6 +85,7 @@ for i in body:
     for r in regs(lhs): d |= comps(r)
     for r in regs(rhs): u |= comps(r)
     sub, pipe, cost = pipes.classify(i)
+    width = ''
     lat = LAT_OP.get(i['op'], DEFAULT_LAT.get(sub, 2.0)) if sub not in ('DLD', 'CLD', 'TLD', 'TST2', 'TST16', 'SPL_LD', 'SPL_ST') else DEFAULT_LAT[sub]
     base = regs(rhs) if sub == 'DLD' else None
     act = sub == 'DLD' and '<4 x s32>' in t and base and len(base) == 1 and '_' in REG.search(rhs).group(1)
@@ -88,16 +96,23 @@ for i in body:
         base = tuple(re.findall(r'\$r\d+(?:_r\d+)*', ops)); imms = re.findall(r'(?<![\w$])(-?\d+)(?![\w])', ops)
         off = int(imms[-2]) if len(imms) >= 2 else 0
         mw = re.search(r'load \(([^)]*)\)', i['text']); width = mw.group(1) if mw else ''
+    nbytes = 0; mwb = re.search(r'load \(([^)]*)\)', i['text'])
+    if sub in ('TST2', 'TST16'):
+        ms = re.search(r'store \(([^)]*)\)', i['text']); width = ms.group(1) if ms else ''
+    if mwb:
+        m2 = re.match(r'<(\d+) x s(\d+)>', mwb.group(1)); m3 = re.match(r's(\d+)', mwb.group(1))
+        nbytes = 32 * (int(m2.group(1)) * int(m2.group(2)) // 8 if m2 else (int(m3.group(1)) // 8 if m3 else 0))
     if sub == 'TLD' and a.tld_lat > 0: lat = a.tld_lat
     if sub == 'MMA' and a.mma_lat > 0: lat = a.mma_lat
     if sub == 'MMA' and a.mma_pipe != 0: cost = max(a.mma_pipe, 0.0)
     if sub == 'INT' and a.int_cost > 0: cost = a.int_cost
     if a.free_ops and str(i['op']) in a.free_ops.split(','): pipe = 'FP32X'
-    P.append(dict(d=d, u=u, sub=sub, pipe=pipe, cost=cost, lat=lat, act=act, op=i['op'], base=base, off=off, width=(width if sub == 'DLD' else '')))
+    if a.xu_ops and str(i['op']) in a.xu_ops.split(','): sub = 'BFEI'; cost = 0.9
+    P.append(dict(d=d, u=u, sub=sub, pipe=pipe, cost=cost, lat=lat, act=act, op=i['op'], base=base, off=off, width=(width if sub in ('DLD', 'TST2', 'TST16') else ''), bytes=(nbytes if sub in ('DLD', 'TLD', 'CLD') else 0)))
 WPC = Counter(); WPROD = {}
 def run(N):
     WPC.clear(); WPROD.clear()
-    pipe_free = defaultdict(float); port_free = defaultdict(float); xu_free = 0.0; tgm_free = 0.0; dld_free = 0.0
+    pipe_free = defaultdict(float); port_free = defaultdict(float); xu_free = 0.0; tgm_free = 0.0; dld_free = 0.0; dp_free = 0.0; sp_free = 0.0
     st = [dict(k=k, port=k % a.ports, pc=0, it=0, last=-a.issue + (k * 131.0) % 400, ready={}, tst=[], wload=False, own=defaultdict(float), iter_end=[], w_op=0.0, w_res=0.0, w_own=0.0, w_bar=0.0, rng=random.Random(a.seed * 1000 + k), w_by=Counter(), prod={}) for k in range(N * a.ports)]
     bars = {}   # (group, it, pc) -> {stream k: arrival time}; released when every member has arrived
     busy = Counter(); total = len(st) * a.iters; done = 0
@@ -166,6 +181,14 @@ def run(N):
         elif p['cost'] > 0:
             key = (port, p['pipe']); start = max(start, pipe_free[key]); pipe_free[key] = start + p['cost']; busy[p['pipe']] += p['cost']; done_t = start + lat
         else: done_t = start + lat
+        if a.store_path > 0 and p['sub'] in ('TST2', 'TST16'):
+            sl = a.tst2_lines if p['sub'] == 'TST2' and 'x s16' not in p.get('width', '') else a.tst16_lines
+            if a.store_block >= 0 and sp_free - start > a.store_block * a.store_path: start = sp_free - a.store_block * a.store_path   # the queue is full: issue waits
+            sp_free = max(sp_free, start) + sl * a.store_path; busy['STLINES(core)'] += sl * a.store_path; done_t = max(done_t, sp_free)
+        if a.xu_tld > 0 and p['sub'] == 'TLD':
+            xs = max(start, xu_free); xu_free = xs + a.xu_tld; busy['XU(core)'] += a.xu_tld; done_t = max(done_t, xu_free)
+        if a.data_path > 0 and p.get('bytes', 0) > 0:
+            lines = max(1, -(-p['bytes'] // 128)); dp_free = max(dp_free, start) + lines * a.data_path; busy['LINES(core)'] += lines * a.data_path; done_t = max(done_t, dp_free)
         ready_ops = max([s['ready'].get(c, 0.0) for c in p['u']] + [0.0])
         if a.store_fwd and p['sub'] in ('SPL_ST', 'TST2', 'TST16', 'DST'): done_t = max(done_t, ready_ops + lat)
         if p['sub'] == 'TLD' and s['tst'] and not a.no_tst_wait: ready_ops = max(ready_ops, max(s['tst']))

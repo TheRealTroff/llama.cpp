@@ -13,7 +13,7 @@ PIPE_OP = {12104: 'CVT', 12105: 'CVT', 12107: 'CVT', 12108: 'CVT', 10225: 'CVT',
            1037: 'FP32', 1038: 'FP32', 1028: 'FP32', 1020: 'FP32', 1021: 'FP32',
            820: 'FP16', 821: 'FP16', 796: 'FP16', 798: 'FP16', 884: 'FP16',
            2884: 'MMA', 860: 'MMA', 2868: 'MMA', 2864: 'MMA',   # 2864: a third operand form (probe arm 4's PV); 2868: the PV-form MMA of the FA decode tile (A from a tile load, B a register half2) - fa decode 2026-10-31
-           17165: 'BFEI', 17166: 'BFE', 17168: 'SHF', 17195: 'SHF', 442: 'SHF',
+           17165: 'BFEI', 17166: 'BFE', 17168: 'BFEI', 17195: 'BFEI', 442: 'SHF',   # 2026-11-02: 17168 (extract from a 16-bit source) and 17195 (16-bit shift) run on the core-wide convert/extract unit like 17165 (rng_f3 / rng_bf16 rings: 1 sg 216, one per port 359, four 1344); 442 (register shift) is per port
            443: 'INT', 444: 'INT', 445: 'INT', 447: 'INT', 454: 'INT', 17880: 'INT', 15311: 'INT', 15230: 'INT', 15320: 'INT', 14468: 'INT',
            12288: 'INT', 12289: 'INT', 12290: 'INT', 12300: 'INT', 12591: 'INT', 12594: 'INT', 16957: 'INT', 610: 'INT', 14977: 'INT', 14980: 'INT', 14981: 'INT',
            606: 'NONE', 466: 'NONE', 574: 'NONE', 597: 'NONE', 598: 'NONE', 599: 'NONE', 602: 'NONE', 479: 'NONE', 483: 'NONE'}

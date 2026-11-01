@@ -1479,7 +1479,47 @@ convert/extract unit 34% for q3_K): the 10-31 harness skeleton (`skel_*`) and th
 shift 17168 (33 per q3_K k-step, class unknown: the probe's shift-by-immediate compiled to a multiply-add) is the first opcode to pin; (ii) the
 pointer-chase L for the one-stream rows; (iii) the placement mechanism.
 
+**No unknown units: the memory paths, the extract unit's membership and the skinny body (2026-11-02 small hours, owner: "We cant have unknown
+units"; results `mem-probe.txt`, `rng-probe.txt`).** The q3_K body (no MMAs) ran at ~972 ns per k-step at 3 per port where the simulator, with every
+unit it knew, said 730. Single-class rings at 1 sg / 1 / 2 / 4 per port (1 sg = one per port means per-port, 4x means core-wide) found the rest of the
+unit inventory:
+
+| unit | scope | rate | probe |
+|---|---|---|---|
+| issue | per port | one instruction per clock (0.63-0.66 ns), every class: iadd, xor, fadd, fma, half add alike | `rng_ia/ix/fa/fm/ha` |
+| convert / extract unit | **core-wide** | one op per clock for the whole core: int<->float converts (12104/10225/...), immediate bfe **17165**, bfe from a 16-bit source **17168**, 16-bit shift **17195** | `rng_cv`, `rng_bf`, `rng_f3`, `rng_bf16` |
+| register shift 442 + bfe 17166 | per port | ~1.06 ns per op | `rng_sr` |
+| load line path | **core-wide** | ~2.2 128-B lines per ns (0.45 ns per line) shared by device L1 loads and threadgroup tile loads; a load costs the lines its 32 lanes touch, not its bytes (the compiler narrowed the uint2/uint4 loads to s32 and the 8/16-B strides still cost 2/4 lines) | `dldw1/2/4`, `tldo16`, `mixo` |
+| store pipe | per port | ~2.6 ns per 2-byte store instruction (the table's 2.8) | `tsts2` |
+| store line path | **core-wide** | ~3.1 lines per ns (0.32 per line): a 2-byte store at 16-B lane stride = 4 lines, a 16-B store at 64-B lane stride = 16 | `mixS8`, `tstv16` |
+| MMA unit + FP32 pipe hold, FP32 ops queued | per port | rule N+Q above | |
+
+Sharing (8 + 8 mixed rings at 4 per port vs the halves): stores + converts = max (separate); stores + tile loads 201 vs max 166 / sum 262 (mostly
+separate); **tile loads + converts 159 vs max 96 / sum 188: the tile-load request path and the convert/extract unit share most of a unit**
+(`--xu-tld 0.45`). Same-address stores are combined before they cost anything (fixed-address store rings run at 13 ns per 16 stores): store probes
+need an address ring. `nstream-sim`: `--data-path 0.45`, `--store-path 0.32 --tst2-lines 4 --tst16-lines 16 --store-block 4`, `--xu-tld 0.45`,
+`--xu-ops`, `--free-ops`; agx-pipes classes 17168/17195 as BFEI (core-wide); `skinny-rule-score.py` now passes `--tg 2` (the tile's two barriers
+per k-step - every earlier skinny score ran barrier-free).
+
+**Where the q3_K body's missing 25% went** (3 per port, hw body ~972, full 1106, no-MMA arm -12%): the measured units are each 20-45% busy and
+move the sim by <3% - the body is not a saturated memory path. The barriers (+48 ns per k-step) and the two extract opcodes on the core-wide unit
+(+30) and the tile loads' share of that unit (+26) take the body from 712 to 852 and the full tile from 859 to 947, with the MMA share right
+(arm 4 -10% vs -12%); the convert/extract unit is now the sim's busiest at 73%. Skinny 3/port with the full set: q4_0 -3%, q4_K -6%, q5_K -6%,
+q3_K -14%, iq4_xs -20%, q6_K -17% (mean 11.1%); FA nsg8 +4.8%; mmx2 6.6/7.7/7.0/5.6%. Skinny 1/port is now 29% too SLOW (the barrier at one
+stream per port: the one-stream exposure item, which also holds FA nsg4 at +16%).
+
+What this leaves: (i) the last 12-14% of the K-quant bodies at the ceiling and iq4_xs/q6_K at -17..-20 (the 17166 register bfe is 2.33 in the
+table, ~1.06 measured per port; iq4_xs's constant gathers) - the next deletion target is the skeleton ladder, whose full body the sim matches
+within 4% while mispricing the no-MMA (hw -19.5%, sim -5%) and no-A-store (hw -6%, sim +36%) arms: the A stores at 64-B lane stride are the 16-line
+case; (ii) one stream per port: barriers and tile-load exposure at a single stream (pointer-chase L); (iii) the store-ring joins need
+`mir2join --block` (small loops lose the largest-block pick to the prologue) before the store path can be scored on its own probes.
+
 ## Log
+- 2026-11-02 small hours: no unknown units (exp/fa-decode-model): rings classify every op - per-port issue 1/clock for all classes; the core-wide
+  convert/extract unit carries CVT + 17165 + 17168 + 17195 and shares most of itself with tile-load requests; a core-wide load LINE path (2.2 lines/ns,
+  device + tile loads, lines not bytes); stores = per-port pipe 2.6 ns + core-wide store line path 3.1 lines/ns (strided lanes = many lines); same-address
+  stores are combined. With barriers (--tg 2) and the extracts on the unit the q3_K body closes from -27% to -12%, full -14%, arm 4 -10% vs -12%;
+  skinny 3/port 11.1%, FA +4.8%. Section above.
 - 2026-11-01 late night: INT is not slower than float (rings: every class one per clock per port); the immediate bfe 17165 and the converts are ONE
   core-wide unit (XU = {CVT, BFEI}); the skinny dequant FP32-class ops (2276/3328) under an MMA -> rule Q: the FP32 pipe is held but FP32 ops queue,
   only consumers wait (--fp32-queue): mmx2 6.6/7.7/7.0/5.6%, FA +2.7%, in-situ arm 4 -15% vs -12% hw; the skinny full tiles now 12-28% too FAST =

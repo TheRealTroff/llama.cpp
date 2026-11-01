@@ -715,3 +715,13 @@ in their inputs; consume whole values; read the histogram.
   MMA streams, so the placement modes coincide and 20 dispatches say nothing. 8 steps separated them (fast mode 2 of 20).
 - **Pipe held vs stream stalled are different rules** (the store-forwarding shape again): dependent fma chains cannot tell them apart, mixed bodies
   can. Test a hold rule on a body whose held-class ops are consumed late (`--fp32-queue`).
+- **Lines, not bytes.** A load or store costs the 128-B lines its 32 lanes touch on a core-wide line path (loads ~2.2 lines/ns, stores ~3.1), not the
+  bytes it moves: a 2-byte store at 16-B lane stride is 4 lines, a half4 at 64-B stride 16. The MIR shows the width, never the stride: take strided
+  footprints from the source. The compiler narrows a wide load whose other components are unused (uint4 -> s32), so consume every component.
+- **Store probes need an address ring and a loop-carried value.** Same-address stores are combined before they cost anything (16 stores in 13 ns at
+  four per port); a store loop with no other side effect is deleted; overlapping ring slots re-create the same-address case at high residency.
+- **Loops without MMAs can lose the hot-block pick**: mir2join takes the largest block, and a 15-25-instruction store loop loses to the prologue.
+  Check the chosen block's instruction count against mir-check, use `--block`.
+- **Every opcode in a body gets a class before the body is scored**: 17168 (bfe from a 16-bit source) and 17195 (16-bit shift) were 'INT per port' in
+  the table and are core-wide; a ring with the exact MIR operand shape (half-register source: `as_type<ushort2>(x)[0]`) is how an opcode gets its probe.
+- **Score the real kernel with its barriers** (`--tg N`): the skinny scorer ran barrier-free for a week; at three per port the two barriers are 5% of the k-step.

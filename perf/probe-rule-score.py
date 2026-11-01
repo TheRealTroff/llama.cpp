@@ -19,7 +19,8 @@ def sim(join, extra):
         if m: return float(m.group(2))
     return float('nan')
 RESID = {('1', '32'): ('1sg', ['--sgs', '1', '--ports', '1']), ('18', '128'): ('1/port', ['--sgs', '1']), ('18', '256'): ('2/port', ['--sgs', '2']), ('18', '384'): ('3/port', ['--sgs', '3']), ('18', '512'): ('4/port', ['--sgs', '4'])}
-JOINDIR = {'mmx2': 'mmx', 'mmx3': 'mmx3'}   # probe group -> scratch mir dir; group mmx2 = the mmx2_* rows plus the mmx_f0 control, from mmx-probe.txt and mmx-resid-probe.txt
+RESID[('1', '32')] = ('1sg', ['--sgs', '1', '--ports', '1'])
+JOINDIR = {'mmx2': 'mmx', 'mmx3': 'mmx3', 'mem': 'mem', 'rng': 'rng'}   # mem group: dldw* excluded (the lane stride is invisible in the MIR), tsto16/tstw16/tsts64/tstv64 excluded (same-address stores, elided by the hardware)   # probe group -> scratch mir dir; group mmx2 = the mmx2_* rows plus the mmx_f0 control, from mmx-probe.txt and mmx-resid-probe.txt
 def joindir(prefix):
     if a.joins: return a.joins
     for s in SCR:
@@ -35,12 +36,12 @@ for pfx in a.probes.split(','):
         if not os.path.exists(f): continue
         for l in open(f):
             m = re.match(r'^(\w+) tg=(\d+) threads=(\d+) .*-> ([\d.]+) ns per iteration', l)
-            if m and (m.group(1).startswith(pfx + '_') or (pfx in ('mmx2', 'mmx3') and m.group(1) == 'mmx_f0')): rows.append((m.group(1), m.group(2), m.group(3), float(m.group(4))))
+            if m and (m.group(1).startswith(pfx + '_') or (pfx in ('mmx2', 'mmx3') and m.group(1) == 'mmx_f0') or (pfx == 'mem' and m.group(1) in ('tldo16', 'mixo', 'tsts2', 'tsts16', 'tstv16', 'mixS8', 'mixL8', 'mixC8', 'mixSL', 'mixSC', 'mixLC'))): rows.append((m.group(1), m.group(2), m.group(3), float(m.group(4))))
     seen = set()
     for k, tg, th, meas in rows:
         if (k, tg, th) in seen: continue   # first measurement of a repeated row
         seen.add((k, tg, th)); name, extra = RESID[(tg, th)]; j = os.path.join(d, k + '.join.json')
-        if not os.path.exists(j): continue
+        if not os.path.exists(j) or meas <= 0: continue
         s = sim(j, extra); e = (s - meas) / meas * 100; errs.setdefault(pfx + ' ' + name, []).append(abs(e))
         if not a.quiet: print(f"{k:14s} {name:7s} sim {s:6.0f} meas {meas:6.1f} {e:+6.1f}%")
 if a.fa:
