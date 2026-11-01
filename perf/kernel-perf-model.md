@@ -1211,8 +1211,66 @@ What the barrier probe leaves: the miss rule at one per port (the rate, or what 
 22 ns tile-load latency still not in the table; the placement mechanism for small grids (the 4x5 exception is the thread to pull:
 a grid-shape sweep at 20 threadgroups with the FA's real nwg knob would say whether a kernel can choose its shape).
 
+**The miss rule, reconciled and probed (2026-11-01 afternoon, owner: "I kind of like the stream probe, but if ... the stall-site
+reconciliation aids our understanding more, do that instead" - both, in that order; `perf/fa-stall-reconcile.py`,
+`nstream-sim.py --dld-tgmem/--dld-cost/--dld-core` + operand-wait attribution by producer pipe, `strm_*` probes in
+`perf/agx-latency/kernels.metal`, results `fa-model-oct31/stream-probe.txt`).**
+
+*The reconciliation (no GPU).* The profiler's per-site stall (cost2, share of kernel time; a site's stall per chunk per simdgroup =
+share x the chunk's wall time) says the K/V loads' consumers barely wait: **37 ns per chunk per simdgroup at 2/port, 303 at
+1/port**, against the stream's measured cost of 770 and 3300 (arm 6). The hot loop's stall is 830 ns per chunk at 2/port (12% of
+the kernel) and sits at tile-load consumers (336), integer-chain consumers (208) and operands defined outside the loop (121); at
+1/port 3325 ns (33%), tile loads 981, INT 633, outside 490, MMA 387, device loads 303, spill fills 186. The no-stream arm's own
+profile (arm 6, 593 ns of stall) loses 152 of the tile-load-consumer stall and 66 of the INT stall, not device-load stall - and its
+body is 29 device loads AND 112 integer ops shorter (the pack / lane-variable shift / mask extraction behind every load), 165 -> 159
+tile loads. So the stream's cost is not latency exposed at the load consumers, and the miss rule (1/4 at 300 ns) was pricing
+something else. A sweep of candidate rules in the simulator found **one knob that fits everything at once: each device load holds
+the core-wide tile-traffic unit for 4 ns, no DRAM-miss term** (2/port 5.91 vs 5.99, 1/port 8.36 vs 8.53, arms 1-6 at 0.766 /
+0.941 / 0.926 / 0.953 / 0.956 / 0.867 against 0.772 / 0.965 / 0.926 / 0.967 / 0.966 / 0.871; 3 and 5 ns bracket it). The
+barrier arm's skew now comes from contention on that unit, with no random misses needed.
+
+*The stream probe (GPU).* Built to measure that 4 ns. Three shapes were needed before the body matched the tile's (ledger): `ulong`
+loads merge into 16-byte loads (`packed_ushort4` = the tile's `<4 x s16> align 2`); a runtime modulo for the ring costs ~130 ALU ops
+per iteration (power-of-two mask); and the tile's load SHAPE is 8 rows per instruction with four lanes per row reading the same
+8-byte slice (`turbo4_chunk_bytes_w`: ~9 lines per instruction), not one row per lane (33 lines: 8.5 ns per load and a same-line
+pile-up in a shared ring). With the tile's shape, 16 loads per iteration per simdgroup, per-threadgroup rings (one threadgroup per
+core at tg 18), forecast frozen first:
+
+| form (ns per iteration) | 1 sg | 1/port | 2/port | 4/port | reading |
+|---|---|---|---|---|---|
+| loads only, cache-resident ring (8-128 KB alike) | 111 | 124 | 206 | 420 | **a device load costs ~1.6 ns of a core-wide unit** (64 / 124, 128 / 206, 256 / 420); the 4 ns forecast refuted, 2.5x too dear |
+| + 8 tile loads | 181 | 193 | 278 | 494 | +70 at every residency: the tile loads' own chain, no shared-unit signature |
+| + 32 MMAs (`ldmma`) | 455 | 459 | 785 | 1454 | the loads cost 41 ns under the MMA pipe at 2/port (743 + 41) |
+| + extraction + 32 MMAs (`ldxmma`, the tile's path) | 602 | 613 | 965 | | extraction chain = +147 / +154 / +180 over `ldmma` |
+| extraction from register words + MMAs (`xmma`, = arm 6) | 560 | 570 | 851 | | `ldxmma - xmma` = **+42 / +43 / +115**: the stream costs 2.6-7 ns per load when the ring is cached |
+| the same from a 2 MB-per-threadgroup ring (36 MB: SLC-level, 400-500 GB/s) | 885 / 560 | 1061 / 570 | 1362 / 850 | | `ldxmma - xmma` = **+325 / +491 / +512 per 16 loads = ~30 ns per load exposed**; loads-only from that ring 452 at 1 sg = the loaded batch latency of 16 loads |
+
+**What the stream costs the tile, then, is exposed latency in the load -> extract -> MMA chain when the bytes come from beyond L2,
+~30 ns per load at both residencies in the probe** (the tile: 17 per load at 2/port with the partner hiding half, 40 at 1/port with
+83 loads per chunk and nothing to hide them), not the loads' occupancy (1.6 ns) and not the extraction's port time (the +150 of the
+chain is the same with cached data). The simulator cannot carry that as a latency: with every load at the loaded 450 ns it reads
+8.87 / 15.1 us (2/port / 1/port), +48% / +77%, and at 300 ns 6.95 / 11.5 - its in-order issue exposes what the hardware hides
+(the profile's 37 ns at the consumers says the hardware hides nearly all of it; the time still goes somewhere the profiler charges
+to tile-load and INT consumers). **So the rule stays `--dld-tgmem 4` (every load 4 ns on the core-wide unit, no misses), labelled
+an effective fit: it reproduces both residencies and six arms within 2%, and the probe says the mechanism behind it is latency
+exposed through the extract chain, which the in-order simulator over-exposes when given directly.** The next modelling step is
+not a knob: it is an issue model in which a simdgroup's loads are in flight together (the batch latency of 16 loads, 450 ns, is
+what the probe measured) and the consumer waits once per batch, not per load.
+
+What this leaves for the stream: the loaded-latency batch rule in the simulator; the `-` bucket of the reconciliation (operands
+defined outside the hot loop, 490 ns at 1/port: spill fills and hoisted loads, to be joined across blocks); the tile's actual
+hit/miss mix (its 57 GB/s DRAM side is small; the probe's 36 MB ring is SLC-bound at 400-500 GB/s, so the ~30 ns per load is the
+SLC figure, not DRAM's). The mask arm is within 1% under the unit rule.
+
+
 
 ## Log
+- 2026-11-01 afternoon: the miss rule reconciled and probed (exp/fa-decode-model): the K/V loads' consumers stall 37 ns per chunk
+  at 2/port (303 at 1/port) against the stream's 770 / 3300 cost - not latency at the consumers; one sim knob fits both residencies
+  and six arms within 2% (each device load 4 ns on the core-wide tile unit, no misses: --dld-tgmem 4); the stream probe (tile-shaped
+  loads, three body shapes to get there) REFUTED that as a mechanism: a load costs 1.6 ns of the unit, 41 ns per 16 under MMAs; the
+  stream's cost is ~30 ns per load of exposed SLC latency in the load->extract->MMA chain (ldxmma - xmma from a 36 MB ring), which the
+  in-order sim over-exposes (+48%/+77% at 450 ns). Rule kept as an effective fit; next = a batch-latency issue model. Section above.
 - 2026-11-01: the barrier probe (exp/fa-decode-model): a threadgroup barrier = 32 ns at 1 and 2 per port, no drain, no device-load
   wait, a late simdgroup costs only its extra work; the compiler merges barriers with no tg-memory op between them; FA arm 3's
   ~150/barrier = 32 + arrival skew, reproduced by nstream-sim --miss-random (arms 3/6 at 0.930/0.869 vs 0.926/0.871); on the way:

@@ -39,6 +39,9 @@ ap.add_argument('--miss-every', type=int, default=0, help='every Nth device load
 ap.add_argument('--barrier-cost', type=float, default=32.0, help='ns a threadgroup barrier costs beyond the sync: MEASURED 32 (2026-11-01 barrier probe: 31-35 at 1 and 2 per port, no drain, no device-load wait; the FA ladder arm 3 wants ~150 = this + arrival skew)')
 ap.add_argument('--miss-random', type=int, default=0, help='each device load of a stream misses with probability 1/N (stream latency --loads), seeded per stream: the arrival skew between the simdgroups of a threadgroup comes from here (--miss-every N is the same rate in lockstep: no skew)')
 ap.add_argument('--seed', type=int, default=1)
+ap.add_argument('--dld-cost', type=float, default=0.0, help='candidate rule: each device load occupies its PORT for this many ns (a 256-B load per simdgroup through a per-port memory path); 0 = the pipe table slot')
+ap.add_argument('--dld-tgmem', type=float, default=0.0, help='candidate rule: each device load occupies the core-wide tile-traffic unit (--tgmem-core) for this many ns: the stream and the tile loads share the memory path (the no-stream arm halves the tile-load consumers stall, 2026-11-01)')
+ap.add_argument('--dld-core', type=float, default=0.0, help='candidate rule: each device load occupies a CORE-WIDE memory unit for this many ns (like --tgmem-core for tile traffic)')
 ap.add_argument('--all-miss', action='store_true', help='every device load pays --loads (the FA decode tile: each K/V tile load is a new line; default = the skinny rule, first weight load per iteration)')
 ap.add_argument('--tg', type=int, default=0, help='threadgroup barriers: streams in groups of this many consecutive stream ids (ports k%%4, so --tg 8 at 2 sg/port = one 8-simdgroup threadgroup per core) wait at every barrier (op 466) until all of the group arrive (fa decode, 2026-10-31)')
 ap.add_argument('--tgmem-core', action='store_true', help='threadgroup memory as ONE core-wide unit: tile load 0.9 ns, 16-byte store 3.9, 2-byte store 1.2 (tldS/tstA/tstB probes at 16 simdgroups) instead of per-port pipes')
@@ -60,10 +63,11 @@ for i in body:
     lat = LAT_OP.get(i['op'], DEFAULT_LAT.get(sub, 2.0)) if sub not in ('DLD', 'CLD', 'TLD', 'TST2', 'TST16', 'SPL_LD', 'SPL_ST') else DEFAULT_LAT[sub]
     base = regs(rhs) if sub == 'DLD' else None
     act = sub == 'DLD' and '<4 x s32>' in t and base and len(base) == 1 and '_' in REG.search(rhs).group(1)
+    if sub == 'DLD' and a.dld_cost > 0: cost = a.dld_cost
     P.append(dict(d=d, u=u, sub=sub, pipe=pipe, cost=cost, lat=lat, act=act, op=i['op']))
 def run(N):
-    pipe_free = defaultdict(float); port_free = defaultdict(float); xu_free = 0.0; tgm_free = 0.0
-    st = [dict(k=k, port=k % a.ports, pc=0, it=0, last=-a.issue + (k * 131.0) % 400, ready={}, tst=[], wload=False, own=defaultdict(float), iter_end=[], w_op=0.0, w_res=0.0, w_own=0.0, w_bar=0.0, rng=random.Random(a.seed * 1000 + k)) for k in range(N * a.ports)]
+    pipe_free = defaultdict(float); port_free = defaultdict(float); xu_free = 0.0; tgm_free = 0.0; dld_free = 0.0
+    st = [dict(k=k, port=k % a.ports, pc=0, it=0, last=-a.issue + (k * 131.0) % 400, ready={}, tst=[], wload=False, own=defaultdict(float), iter_end=[], w_op=0.0, w_res=0.0, w_own=0.0, w_bar=0.0, rng=random.Random(a.seed * 1000 + k), w_by=Counter(), prod={}) for k in range(N * a.ports)]
     bars = {}   # (group, it, pc) -> {stream k: arrival time}; released when every member has arrived
     busy = Counter(); total = len(st) * a.iters; done = 0
     while done < total:
@@ -80,6 +84,9 @@ def run(N):
                 t = max(arr[0].values()) + a.barrier_cost
             if best is None or t < best[0]: best = (t, s)
         t, s = best; p = P[s['pc']]; port = s['port']
+        if p['u'] and s['ready']:   # operand-wait attribution to the producer's pipe (once per issued instruction)
+            rc = max(p['u'], key=lambda c: s['ready'].get(c, 0.0)); rt = s['ready'].get(rc, 0.0)
+            if rt > s['last'] + a.issue: s['w_by'][s['prod'].get(rc, '-')] += rt - (s['last'] + a.issue)
         if a.tg and p['op'] == 466:
             key = (s['k'] // a.tg, s['it'], s['pc']); arr = bars[key]; s['w_bar'] += t - arr[0][s['k']]; arr[1].add(s['k'])
             if len(arr[1]) == a.tg: del bars[key]
@@ -95,6 +102,10 @@ def run(N):
         start = max(t, port_free[port])
         if p['sub'] in XU:
             start = max(start, xu_free); xu_free = start + a.xu; busy['XU(core)'] += a.xu; done_t = start + lat
+        elif a.dld_tgmem > 0 and p['sub'] == 'DLD':
+            start = max(start, tgm_free); tgm_free = start + a.dld_tgmem; busy['TGMEM(core)'] += a.dld_tgmem; done_t = start + lat
+        elif a.dld_core > 0 and p['sub'] == 'DLD':
+            start = max(start, dld_free); dld_free = start + a.dld_core; busy['DLD(core)'] += a.dld_core; done_t = start + lat
         elif a.tgmem_core and p['sub'] in TGM:
             start = max(start, tgm_free); tgm_free = start + TGM[p['sub']]; busy['TGMEM(core)'] += TGM[p['sub']]; done_t = start + lat
         elif p['sub'] == 'MMA' and a.mma_queue > 0:
@@ -112,7 +123,7 @@ def run(N):
         s['w_op'] += max(0.0, ready_ops - (s['last'] + a.issue)); s['w_res'] += start - max(t, s['last'] + a.issue); s['w_own'] += max(0.0, t - max(ready_ops, s['last'] + a.issue))
         port_free[port] = start + a.port_slot; s['last'] = start
         if p['sub'] in OWN and OWN[p['sub']] > 0: s['own'][p['sub']] = start + OWN[p['sub']]
-        for c in p['d']: s['ready'][c] = done_t
+        for c in p['d']: s['ready'][c] = done_t; s['prod'][c] = p['sub']
         if p['sub'] in ('TST2', 'TST16'): s['tst'].append(done_t)
         s['pc'] += 1
         if s['pc'] == len(P):
@@ -122,6 +133,9 @@ def run(N):
         e = s['iter_end']; h = len(e) // 2; per.append((e[-1] - e[h - 1]) / (len(e) - h))
     t_sg = sum(per) / len(per)
     nit = sum(s['it'] for s in st); waits = {k: sum(s[k] for s in st) / nit for k in ('w_op', 'w_res', 'w_own', 'w_bar')}
+    wb = Counter()
+    for s_ in st: wb.update(s_['w_by'])
+    waits['w_by'] = Counter({k: v / nit for k, v in wb.items()})
     span = max(s['iter_end'][-1] for s in st); n_ports = a.ports
     util = {k: (busy[k] / span) / (n_ports if not k.endswith('(core)') else 1) for k in busy}
     return t_sg, util, waits
@@ -131,3 +145,4 @@ for N in [int(x) for x in a.sgs.split(',')]:
     t_sg, util, w = run(N)
     print(f"{N:7d} {N * a.ports:8d} {t_sg:14.0f} {N * a.ports / t_sg * 1e3:12.1f}   " + ' '.join(f"{k} {v:4.2f}" for k, v in sorted(util.items(), key=lambda x: -x[1]) if v > 0.02)
           + f"   | per sg-iter: operand wait {w['w_op']:.0f} ns, own-unit wait {w['w_own']:.0f}, blocked by port/pipe {w['w_res']:.0f}, at barriers {w['w_bar']:.0f}, issuing {len(P) * a.issue:.0f}")
+    print('      operand wait by producer pipe (ns per sg-iter): ' + ' '.join(f"{k}:{v:.0f}" for k, v in w['w_by'].most_common(8)))

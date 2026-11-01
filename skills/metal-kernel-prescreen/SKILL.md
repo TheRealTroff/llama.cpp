@@ -626,6 +626,16 @@ in their inputs; consume whole values; read the histogram.
   the immediate bfe 17165 is ~0.9 ns (2.33 is the register-offset form 17166) and 13555 is one issue slot + ~25 ns latency (its MIR
   text is `(invariant load ... addrspace 2)` - regexes wanting `(load` miss it). The simulator's MMA rule (nstream-sim --mma-fp32 8
   --mma-fp32-h 6: the MMA holds the FP32 pipe for most of its 10.6 ns) brought the six skinny ladders within 7% mean.
+- 2026-11-01 afternoon (the stream probe, perf/kernel-perf-model.md "The miss rule, reconciled and probed"): **a load probe must
+  copy the kernel's load SHAPE, not its byte count** - the Turbo4 tile's load instruction reads 8 rows with four lanes per row on the
+  same 8-byte slice (~9 lines); one-row-per-lane (33 lines) read 5x the unit cost and piled up on shared lines. Three codegen traps on
+  the way: `ulong` loads merge into 16-byte loads (use `packed_ushort4` = the tile's `<4 x s16> align 2`), a runtime modulo for a ring
+  is ~130 ALU ops per iteration (power-of-two mask), and a tiny shared ring makes every simdgroup hit the same lines. **A simulator
+  knob that fits every arm within 2% can still be the wrong mechanism**: the 4 ns per-load unit rule fit both residencies and six
+  arms; the probe measured 1.6 ns, and the cost is exposed latency in the load->extract->MMA chain (~30 ns per load from SLC). Keep
+  such a rule labelled as a fit and measure the unit it names before building on it. The reconciliation first (no GPU) told which
+  probe to build: the per-site stall at the load consumers was 37 ns against a 770 ns stream cost, so the probe had to carry the
+  consumer chain, not just the loads.
 - 2026-11-01 (the barrier probe, perf/kernel-perf-model.md "The barrier probe"): **a micro-probe's residency is a measurement, not a
   dispatch parameter** - 20 threadgroups on the 20-core M4 Pro put two on one core in most grid shapes (18 fill, the 19th doubles the
   time; 2-sg threadgroups step at 37, 1-sg at 55), while an 80-threadgroup kernel uses all 20 in strict rounds: check the step with a

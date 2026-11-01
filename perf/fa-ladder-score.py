@@ -19,7 +19,7 @@ def sim(join):
     subprocess.run([sys.executable, os.path.join(HERE, 'fa-chunk-join.py'), join, cj], check=True, capture_output=True)
     k = subprocess.run([sys.executable, os.path.join(HERE, 'kstep-sim.py'), cj], capture_output=True, text=True).stdout
     lone = float(re.search(r'steady-state iteration: ([0-9.]+) ns', k).group(1)); body = int(re.search(r'loop body (\d+) instr', k).group(1))
-    n = subprocess.run([sys.executable, os.path.join(HERE, 'nstream-sim.py'), cj, '--sgs', '2', '--tg', '8'] + a.sim.split(), capture_output=True, text=True).stdout.strip().split('\n')[-1]
+    n = subprocess.run([sys.executable, os.path.join(HERE, 'nstream-sim.py'), cj, '--sgs', '2', '--tg', '8'] + a.sim.split(), capture_output=True, text=True).stdout.strip().split('\n'); n = [l for l in n if ' FP16 ' in l][-1]
     f = n.split(); return body, lone, float(f[2]), re.search(r'FP16 ([0-9.]+)', n).group(1)
 rows = []
 for n in [int(x) for x in a.arms.split(',')]:

@@ -1628,3 +1628,72 @@ BARK_SET(0)
 BARK_SET(1)
 BARK_SET(2)
 BARK_SET(4)
+
+// ---- the stream probe (perf/kernel-perf-model.md, 2026-11-01): what does a device load cost the core? The FA decode simulator fits
+// both residencies and the ladder with ONE rule - each 8-byte-per-lane device load (256 B per simdgroup) holds a core-wide memory unit
+// for ~4 ns, no DRAM-miss term at all (the consumers sit 27-110 instructions behind). The probe reproduces the tile's load SHAPE
+// (turbo4_chunk_bytes_w): a load instruction reads 8 rows (lane row = lane/4) at the 132-B Turbo4 row stride, the four lanes of a row
+// the same 8-byte slice (4-way duplication), so one instruction touches 8 x 8 B over ~9 lines; four slices k=0..3 walk 32 B of the
+// row, four row groups cover 32 rows: 16 loads per iteration per simdgroup, simdgroups on distinct rows, rows advancing by
+// nsg x 32 per iteration inside a per-threadgroup ring of --bytes/18 bytes (262144 = 14.5 KB per core: L1-ish; 1048576 = 58 KB: L2;
+// 67108864 = 3.7 MB: streaming). Forms: loads only (strm_ld), + 32 MMAs on 8 accumulators (strm_ldmma, the FA mix), + 8 tile loads
+// (strm_ldtld: do device loads and tile loads share the unit?). One threadgroup per core (--tg 18 --smem 26208), --threads 32 / 128 /
+// 256 / 512 = 1 sg / 1 / 2 / 4 per port. The first shape tried (every lane its own row, 33 lines per instruction) is kept in
+// stream-probe.txt as the 'lane-per-row' rows: 8.5 ns per load core-wide at 1/port and a same-line pile-up beyond.
+#define SLDK(X, G, K) X[4 * (G) + (K)] = ushort4(*(device const packed_ushort4 *)(base + ((off + (sg * 32 + 8 * (G) + lr) * 132) & mask) + 8 * (K)));
+#define SLDG(X, G) SLDK(X, G, 0) SLDK(X, G, 1) SLDK(X, G, 2) SLDK(X, G, 3)
+#define SLD16(X) SLDG(X, 0) SLDG(X, 1) SLDG(X, 2) SLDG(X, 3)
+#define SCONSUME(X) xs ^= X[0] ^ X[1] ^ X[2] ^ X[3] ^ X[4] ^ X[5] ^ X[6] ^ X[7] ^ X[8] ^ X[9] ^ X[10] ^ X[11] ^ X[12] ^ X[13] ^ X[14] ^ X[15];
+#define STLD16 simdgroup_load(a0, sm + 64 * ((i + 0) & 15), 8, 0, false); simdgroup_load(a1, sm + 64 * ((i + 1) & 15), 8, 0, false); simdgroup_load(a2, sm + 64 * ((i + 2) & 15), 8, 0, false); simdgroup_load(a3, sm + 64 * ((i + 3) & 15), 8, 0, false); \
+    simdgroup_load(a4, sm + 64 * ((i + 4) & 15), 8, 0, false); simdgroup_load(a5, sm + 64 * ((i + 5) & 15), 8, 0, false); simdgroup_load(a6, sm + 64 * ((i + 6) & 15), 8, 0, false); simdgroup_load(a7, sm + 64 * ((i + 7) & 15), 8, 0, false); \
+    hs += a0.thread_elements()[0] + a1.thread_elements()[1] + a2.thread_elements()[0] + a3.thread_elements()[1] + a4.thread_elements()[0] + a5.thread_elements()[1] + a6.thread_elements()[0] + a7.thread_elements()[1];
+#define STRM(NAME, MMA, TLD) \
+kernel void NAME (device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], constant uint & nbytes [[buffer(3)]], threadgroup half * sm [[threadgroup(0)]]) { \
+    FILL_TG(sm) \
+    const uint lane = tid & 31; const uint lr = lane / 4; const uint tg = t / tpg; const uint nsg = tpg / 32; \
+    const uint span = 1u << (31 - clz((nbytes / 18) - 8192)); const uint mask = span - 1; const uint stride = nsg * 32 * 132;   /* power-of-two ring per threadgroup: a runtime modulo costs ~130 ALU ops per iteration */ \
+    device const char * base = (device const char *) d + tg * (nbytes / 18); \
+    uint off = 0; \
+    simdgroup_half8x8 a0, a1, a2, a3, a4, a5, a6, a7; simdgroup_load(a0, sm, 8, 0, false); a1 = a0; a2 = a0; a3 = a0; a4 = a0; a5 = a0; a6 = a0; a7 = a0; \
+    simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+4] & 1) * half(1e-3f)), b1 = make_filled_simdgroup_matrix<half, 8>(half(d[t+5] & 1) * half(1e-3f)), b2 = make_filled_simdgroup_matrix<half, 8>(half(d[t+6] & 1) * half(1e-3f)), b3 = make_filled_simdgroup_matrix<half, 8>(half(d[t+7] & 1) * half(1e-3f)); \
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f), c1 = c0, c2 = c0, c3 = c0, c4 = c0, c5 = c0, c6 = c0, c7 = c0; \
+    ushort4 xs = ushort4(0); half hs = 0.0h; ushort4 x[16]; \
+    for (uint i = 0; i < n; ++i) { \
+        SLD16(x) \
+        if (MMA) { BMMA8(a0) BMMA8(a0) BMMA8(a0) BMMA8(a0) } \
+        if (TLD) { STLD16 } \
+        SCONSUME(x) \
+        off += stride; if (off >= span) off -= span; } \
+    o[t] = float(xs.x ^ xs.y ^ xs.z ^ xs.w) + float(hs) + c0.thread_elements()[0] + c1.thread_elements()[1] + c2.thread_elements()[0] + c3.thread_elements()[1] + c4.thread_elements()[0] + c5.thread_elements()[1] + c6.thread_elements()[0] + c7.thread_elements()[1]; }
+STRM(strm_ld, 0, 0)
+STRM(strm_ldmma, 1, 0)
+STRM(strm_ldtld, 0, 1)
+
+// the stream's full path as the tile has it (turbo4_chunk_bytes_w + TR_PAIR_B): load -> pack the four ushorts into two words -> lane-variable
+// shift (sh = 8*(lane%4)) and mask to two bytes -> half2 pair (byte*norm, byte) as an MMA operand -> 2 MMAs per load. strm_ldxmma = the real
+// path; strm_xmma = the same with the words from registers (what deletion arm 6 does: bytes from the lane id); strm_ldmma above = loads +
+// MMAs with no extraction. (ldxmma - xmma) = what the stream costs in the tile's structure; (ldxmma - ldmma) = the extraction chain.
+#define SXTR(K) { const uint lo = (uint) x[K].x | ((uint) x[K].y << 16); const uint hi = (uint) x[K].z | ((uint) x[K].w << 16); \
+    ((thread half2 &) a0.thread_elements()) = half2((half) ((lo >> sh) & 0xFF) * nrm, (half) ((hi >> sh) & 0xFF)); \
+    simdgroup_multiply_accumulate(c##K, a0, b0, c##K); simdgroup_multiply_accumulate(c##K, a0, b1, c##K); }
+#define SX16 SXTR(0) SXTR(1) SXTR(2) SXTR(3) SXTR(4) SXTR(5) SXTR(6) SXTR(7) SXTR(8) SXTR(9) SXTR(10) SXTR(11) SXTR(12) SXTR(13) SXTR(14) SXTR(15)
+#define SREGWORDS(X) { _Pragma("clang loop unroll(full)") for (short k = 0; k < 16; ++k) { X[k] = ushort4((ushort)(lane + 5 * k + (i & 7)), (ushort)(lane * 3 + k), (ushort)(k * 7 + (i & 3)), (ushort)(lane ^ k)); } }
+#define STRMX(NAME, LD) \
+kernel void NAME (device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], constant uint & nbytes [[buffer(3)]], threadgroup half * sm [[threadgroup(0)]]) { \
+    FILL_TG(sm) \
+    const uint lane = tid & 31; const uint lr = lane / 4; const uint tg = t / tpg; const uint nsg = tpg / 32; const uint sh = 8 * (lane % 4); \
+    const uint span = 1u << (31 - clz((nbytes / 18) - 8192)); const uint mask = span - 1; const uint stride = nsg * 32 * 132; \
+    device const char * base = (device const char *) d + tg * (nbytes / 18); \
+    uint off = 0; const half nrm = half(d[t + 9] & 7) * half(1e-2f); \
+    simdgroup_half8x8 a0; simdgroup_load(a0, sm, 8, 0, false); \
+    simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+4] & 1) * half(1e-3f)), b1 = make_filled_simdgroup_matrix<half, 8>(half(d[t+5] & 1) * half(1e-3f)); \
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f), c1 = c0, c2 = c0, c3 = c0, c4 = c0, c5 = c0, c6 = c0, c7 = c0, c8 = c0, c9 = c0, c10 = c0, c11 = c0, c12 = c0, c13 = c0, c14 = c0, c15 = c0; \
+    ushort4 x[16]; \
+    for (uint i = 0; i < n; ++i) { \
+        if (LD) { SLD16(x) } else { SREGWORDS(x) } \
+        SX16 \
+        off += stride; if (off >= span) off -= span; } \
+    o[t] = c0.thread_elements()[0] + c1.thread_elements()[1] + c2.thread_elements()[0] + c3.thread_elements()[1] + c4.thread_elements()[0] + c5.thread_elements()[1] + c6.thread_elements()[0] + c7.thread_elements()[1] \
+         + c8.thread_elements()[0] + c9.thread_elements()[1] + c10.thread_elements()[0] + c11.thread_elements()[1] + c12.thread_elements()[0] + c13.thread_elements()[1] + c14.thread_elements()[0] + c15.thread_elements()[1]; }
+STRMX(strm_ldxmma, 1)
+STRMX(strm_xmma, 0)
