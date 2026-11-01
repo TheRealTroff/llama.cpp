@@ -12,7 +12,7 @@ LOG=$OUT/nsg-timing-$LINE-kv$KV-nb$NB${TAG:+-$TAG}.txt
 echo "# $(date '+%F %T') binary $BIN ($(stat -f '%Sm' "$BIN")) line $LINE kv $KV nb $NB extra '$EXTRA'" | tee -a "$LOG"
 for rep in $(seq 1 "$REPS"); do
   for nsg in $NSGS; do
-    res=$(cd "$B" && env "${PICK_ENV[@]}" $EXTRA GGML_FA_Q24_NSG=$nsg "$BIN" perf -o FLASH_ATTN_EXT -b MTL0 -p "$FILT" 2>&1 | grep -E 'us/run|loaded kernel_flash_attn_ext_q' | grep -v reduce)
+    res=$(cd "$B" && caffeinate -i env "${PICK_ENV[@]}" $EXTRA GGML_FA_Q24_NSG=$nsg "$BIN" perf -o FLASH_ATTN_EXT -b MTL0 -p "$FILT" 2>&1 | grep -E 'us/run|loaded kernel_flash_attn_ext_q' | grep -v reduce)
     echo "$res" | awk -v nsg="$nsg" -v rep="$rep" '/loaded/ {k=$0; sub(/.*loaded /,"",k); sub(/ .*/,"",k)} /us\/run/ {printf "nsg %s rep %s %s us/run  %s\n", nsg, rep, $4, k}' | tee -a "$LOG"
   done
 done

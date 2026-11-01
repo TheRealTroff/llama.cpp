@@ -99,5 +99,9 @@
  "notes": {
   "2868": "MMA, the PV form of the FA decode tile (A = an 8x8 tile loaded from threadgroup memory, B = a half2 register operand, float accumulate in place); priced as 2884 (fa decode, 2026-10-31)",
   "2864": "MMA, a third operand-form variant (the PV MMA of the no-table probe arm: both operands register half2 pairs); priced as 2884 (fa decode, 2026-10-31)"
+ },
+ "barrier": {
+  "ns": 32,
+  "note": "threadgroup_barrier(mem_threadgroup) measured 2026-11-01 (bar_* probes, barrier-probe.txt): 31-35 ns per barrier at 1 and 2 simdgroups per port and for two 4-sg threadgroups on a core; the same for MMA-bound, FMA-bound and store->load bodies; a barrier does not wait for outstanding device loads (+5 ns with a DRAM chase in flight) and a late simdgroup costs exactly its extra work (the wait is free). The compiler merges adjacent barriers with no threadgroup-memory op between them. Lockstep store->barrier->load (barrier_u16, Oct 30) read +25/+30."
  }
 }

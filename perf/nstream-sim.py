@@ -15,7 +15,7 @@ on its own port, every other class does not); the port's issue slot. N streams r
 Output per N: per-simdgroup iteration time (compare: pad-ladder t_step x resident threadgroups), iterations/us per core (compare:
 the ceiling X at N = 4), resource busy shares, and the stream's time split per iteration: waiting on operands (compare: the
 profiler's stall share x the measured k-step), waiting on its own unit spacing, blocked by a busy port or pipe, and issuing."""
-import argparse, json, os, re, sys
+import random, argparse, json, os, re, sys
 from collections import Counter, defaultdict
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import importlib; pipes = importlib.import_module('agx-pipes')
@@ -36,7 +36,9 @@ ap.add_argument('--mma-fp32', type=float, default=0.0, help='candidate rule: eac
 ap.add_argument('--mma-fp32-h', type=float, default=0.0, help='the same for the half-accumulate MMA (op 860)')
 ap.add_argument('--mma-xu', type=float, default=0.0, help='candidate rule: each MMA also occupies the core-wide convert unit for this many ns')
 ap.add_argument('--miss-every', type=int, default=0, help='every Nth device load of a stream pays --loads, the rest hit L1 (the FA decode tile: one new line per key row per 4 dim-step loads)')
-ap.add_argument('--barrier-cost', type=float, default=0.0, help='ns a threadgroup barrier costs beyond the sync (the drain of in-flight MMAs and stores; FA ladder arm 3)')
+ap.add_argument('--barrier-cost', type=float, default=32.0, help='ns a threadgroup barrier costs beyond the sync: MEASURED 32 (2026-11-01 barrier probe: 31-35 at 1 and 2 per port, no drain, no device-load wait; the FA ladder arm 3 wants ~150 = this + arrival skew)')
+ap.add_argument('--miss-random', type=int, default=0, help='each device load of a stream misses with probability 1/N (stream latency --loads), seeded per stream: the arrival skew between the simdgroups of a threadgroup comes from here (--miss-every N is the same rate in lockstep: no skew)')
+ap.add_argument('--seed', type=int, default=1)
 ap.add_argument('--all-miss', action='store_true', help='every device load pays --loads (the FA decode tile: each K/V tile load is a new line; default = the skinny rule, first weight load per iteration)')
 ap.add_argument('--tg', type=int, default=0, help='threadgroup barriers: streams in groups of this many consecutive stream ids (ports k%%4, so --tg 8 at 2 sg/port = one 8-simdgroup threadgroup per core) wait at every barrier (op 466) until all of the group arrive (fa decode, 2026-10-31)')
 ap.add_argument('--tgmem-core', action='store_true', help='threadgroup memory as ONE core-wide unit: tile load 0.9 ns, 16-byte store 3.9, 2-byte store 1.2 (tldS/tstA/tstB probes at 16 simdgroups) instead of per-port pipes')
@@ -61,7 +63,7 @@ for i in body:
     P.append(dict(d=d, u=u, sub=sub, pipe=pipe, cost=cost, lat=lat, act=act, op=i['op']))
 def run(N):
     pipe_free = defaultdict(float); port_free = defaultdict(float); xu_free = 0.0; tgm_free = 0.0
-    st = [dict(k=k, port=k % a.ports, pc=0, it=0, last=-a.issue + (k * 131.0) % 400, ready={}, tst=[], wload=False, own=defaultdict(float), iter_end=[], w_op=0.0, w_res=0.0, w_own=0.0, w_bar=0.0) for k in range(N * a.ports)]
+    st = [dict(k=k, port=k % a.ports, pc=0, it=0, last=-a.issue + (k * 131.0) % 400, ready={}, tst=[], wload=False, own=defaultdict(float), iter_end=[], w_op=0.0, w_res=0.0, w_own=0.0, w_bar=0.0, rng=random.Random(a.seed * 1000 + k)) for k in range(N * a.ports)]
     bars = {}   # (group, it, pc) -> {stream k: arrival time}; released when every member has arrived
     busy = Counter(); total = len(st) * a.iters; done = 0
     while done < total:
@@ -84,6 +86,8 @@ def run(N):
         lat = p['lat']
         if p['sub'] == 'DLD':
             if a.all_miss: lat = stream_lat
+            elif a.miss_random:
+                lat = stream_lat if s['rng'].random() < 1.0 / a.miss_random else MEM['device_l1']
             elif a.miss_every:
                 s['nld'] = s.get('nld', 0) + 1; lat = stream_lat if s['nld'] % a.miss_every == 1 or a.miss_every == 1 else MEM['device_l1']
             elif p['act'] or s['wload']: lat = MEM['device_l1']

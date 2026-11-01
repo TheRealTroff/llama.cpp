@@ -1581,3 +1581,50 @@ kernel void spill64_u1(device const uint * d [[buffer(0)]], device float * o [[b
     float a = 1.0f + as_type<float>(d[t+2]) * 1e-30f, b = as_type<float>(d[t+1]) * 1e-30f; ACC_DECL(64) LOOP(ACC_STEP(64)) ACC_OUT(64) }
 kernel void spill112_u1(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]]) {
     float a = 1.0f + as_type<float>(d[t+2]) * 1e-30f, b = as_type<float>(d[t+1]) * 1e-30f; ACC_DECL(112) LOOP(ACC_STEP(112)) ACC_OUT(112) }
+
+// ---- the barrier probe (perf/kernel-perf-model.md, 2026-11-01: the FA ladder's arm 3 prices a chunk barrier at ~150 ns at one AND two
+// simdgroups per port, the lockstep store->barrier->load probe above at +25..30). One threadgroup per core (--smem 26208 = the FA tile's
+// footprint, --tg 20), --threads 32 / 128 / 256 = 1 / 4 / 8 simdgroups (= 0 / 1 / 2 per port). Per iteration four segments of work with
+// B = 0 / 1 / 2 / 4 threadgroup barriers placed evenly (B=1: after segment 4; B=2: after 2 and 4; B=4: after each) so the slope over B
+// is the price of one barrier with the work between barriers shrinking. Forms (PRE before the barrier, POST after):
+//   mma  : 8 MMAs on 8 independent accumulators per segment (pipe-bound, 94 ns at one per port) - the balanced sync + drain
+//   fma  : 64 FP32 FMAs on 8 chains per segment (short-latency pipe) - does the drain depend on the in-flight latency?
+//   stld : tile store -> barrier -> tile load of the neighbour's slot -> 8 MMAs on it (the real producer/consumer pattern)
+//   skew : mma, plus simdgroup 0 alone does 32 extra MMAs before the last barrier (arrival skew of one simdgroup per threadgroup)
+//   dld  : a DRAM pointer-chase load issued at the top of each segment, consumed one iteration later (hidden at B=0 if nothing drains
+//          outstanding device loads at a barrier) - does threadgroup_barrier(mem_threadgroup) wait for device loads?
+#define BMMA8(A) simdgroup_multiply_accumulate(c0, A, b0, c0); simdgroup_multiply_accumulate(c1, A, b1, c1); simdgroup_multiply_accumulate(c2, A, b2, c2); simdgroup_multiply_accumulate(c3, A, b3, c3); \
+    simdgroup_multiply_accumulate(c4, A, b0, c4); simdgroup_multiply_accumulate(c5, A, b1, c5); simdgroup_multiply_accumulate(c6, A, b2, c6); simdgroup_multiply_accumulate(c7, A, b3, c7);
+#define BFMA8 f0 = fma(f0, fa, fb); f1 = fma(f1, fa, fb); f2 = fma(f2, fa, fb); f3 = fma(f3, fa, fb); f4 = fma(f4, fa, fb); f5 = fma(f5, fa, fb); f6 = fma(f6, fa, fb); f7 = fma(f7, fa, fb);
+#define BFMA64 R8(BFMA8)
+#define BBAR(F) if (F) threadgroup_barrier(mem_flags::mem_threadgroup);
+#define BNONE
+#define BSTORE simdgroup_store(c0, sw + 64 * sg, 8);
+#define BLOADMMA simdgroup_load(a1, sw + 64 * nxt, 8, 0, false); BMMA8(a1)
+#define BSKEW if (sg == 0) { BMMA8(a0) BMMA8(a0) BMMA8(a0) BMMA8(a0) }
+#define BDLD(X) X = d[X];
+#define BARK(NAME, B, PRE0, PRE1, PRE2, PRE3, POST) \
+kernel void NAME (device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], constant uint & nbytes [[buffer(3)]], threadgroup half * sm [[threadgroup(0)]]) { \
+    FILL_TG(sm) \
+    threadgroup float * sw = (threadgroup float *) (sm + 4096); const uint nsg = tpg / 32; const uint nxt = (sg + 1) % nsg; \
+    simdgroup_half8x8 a0; simdgroup_load(a0, sm + 256 * (sg & 7), 8, 0, false); simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8>(0.f); \
+    simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+4] & 1) * half(1e-3f)), b1 = make_filled_simdgroup_matrix<half, 8>(half(d[t+5] & 1) * half(1e-3f)), b2 = make_filled_simdgroup_matrix<half, 8>(half(d[t+6] & 1) * half(1e-3f)), b3 = make_filled_simdgroup_matrix<half, 8>(half(d[t+7] & 1) * half(1e-3f)); \
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f), c1 = c0, c2 = c0, c3 = c0, c4 = c0, c5 = c0, c6 = c0, c7 = c0; \
+    float f0 = as_type<float>(d[t+8]) * 1e-30f, f1 = f0 + 1.f, f2 = f0 + 2.f, f3 = f0 + 3.f, f4 = f0 + 4.f, f5 = f0 + 5.f, f6 = f0 + 6.f, f7 = f0 + 7.f; \
+    const float fa = as_type<float>(d[t+16] & 0x3F7FFFFFu), fb = as_type<float>(d[t+17] & 0x3F7FFFFFu); \
+    uint x0 = d[t], x1 = d[t + 1024], x2 = d[t + 2048], x3 = d[t + 3072]; \
+    for (uint i = 0; i < n; ++i) { \
+        PRE0 BBAR(B >= 4) POST   PRE1 BBAR(B >= 2) POST   PRE2 BBAR(B >= 4) POST   PRE3 BBAR(B >= 1) POST } \
+    o[t] = c0.thread_elements()[0] + c1.thread_elements()[1] + c2.thread_elements()[0] + c3.thread_elements()[1] + c4.thread_elements()[0] + c5.thread_elements()[1] + c6.thread_elements()[0] + c7.thread_elements()[1] \
+         + f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + float(x0 ^ x1 ^ x2 ^ x3) + a1.thread_elements()[0]; }
+#define BTST(S) sw[640 + 32 * (S) + tid] = float(i);   /* one scalar store per segment: without a threadgroup-memory op between them the compiler merges the barriers into one (mir-check) */
+#define BARK_SET(B) \
+BARK(bar_mma_b##B,  B, BTST(0), BTST(1), BTST(2), BTST(3), BMMA8(a0)) \
+BARK(bar_fma_b##B,  B, BTST(0), BTST(1), BTST(2), BTST(3), BFMA64) \
+BARK(bar_stld_b##B, B, BSTORE, BSTORE, BSTORE, BSTORE, BLOADMMA) \
+BARK(bar_skew_b##B, B, BTST(0), BTST(1), BTST(2), BTST(3) BSKEW, BMMA8(a0)) \
+BARK(bar_dld_b##B,  B, BTST(0) BDLD(x0), BTST(1) BDLD(x1), BTST(2) BDLD(x2), BTST(3) BDLD(x3), BMMA8(a0))
+BARK_SET(0)
+BARK_SET(1)
+BARK_SET(2)
+BARK_SET(4)

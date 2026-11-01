@@ -626,6 +626,15 @@ in their inputs; consume whole values; read the histogram.
   the immediate bfe 17165 is ~0.9 ns (2.33 is the register-offset form 17166) and 13555 is one issue slot + ~25 ns latency (its MIR
   text is `(invariant load ... addrspace 2)` - regexes wanting `(load` miss it). The simulator's MMA rule (nstream-sim --mma-fp32 8
   --mma-fp32-h 6: the MMA holds the FP32 pipe for most of its 10.6 ns) brought the six skinny ladders within 7% mean.
+- 2026-11-01 (the barrier probe, perf/kernel-perf-model.md "The barrier probe"): **a micro-probe's residency is a measurement, not a
+  dispatch parameter** - 20 threadgroups on the 20-core M4 Pro put two on one core in most grid shapes (18 fill, the 19th doubles the
+  time; 2-sg threadgroups step at 37, 1-sg at 55), while an 80-threadgroup kernel uses all 20 in strict rounds: check the step with a
+  threadgroup-count ladder on the pipe-bound form before reading any "one per core" row, and run one-per-core rows at 18. Two
+  compiler traps for barrier probes: adjacent barriers with no threadgroup-memory op between them are merged (mir-check shows one
+  fence where the source has four - put a scalar tg store per segment), and a float accumulator tile does not load as a half tile.
+  A CPU gap between command buffers is not a placement test (the clock drops in the gap; the slope method needs a warm clock). The
+  finding itself: threadgroup_barrier = 32 ns at 1-2 per port, no drain, no wait for device loads, a late simdgroup costs only its
+  extra work; a kernel's measured per-barrier cost above 32 is arrival skew (model it with per-stream random misses, not a cost).
 - 2026-10-31 night (FA decode, perf/kernel-perf-model.md "FA decode"): **a new kernel family can emit MMA opcodes the pipe map has never
   seen** - the FA tile's PV multiply (float score tile x half register pair) is opcode 2868, a register-pair form is 2864; both were
   priced as f32 adds and the simulator was 28% short. Before trusting a simulator number on a new family, count the MMAs the

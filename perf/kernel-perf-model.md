@@ -1018,9 +1018,9 @@ reach 7 - the simulator on a mul_mm tile's loop body says where the other three 
 is 7.8 TFLOPS and the mm tiles sit at 97-99% of it (evening section); what remains open there is the single-simdgroup
 MMA/ALU overlap rule for the simulator; (3) the simulator's misses: iq4_xs -13% (the lookup-table gathers: price them with a gather micro-kernel) and q8_0 -16%
 (its join is the 5120x48 row - rejoin at 17408x5120); the loop-body rule and the activation-load heuristic are the fragile parts; (4) the small-grid under-fill (why four queued threadgroups leave a core at a quarter of
-the counter) is unchanged; (5) the other latency-bound families get the same treatment: a join, the simulator, a ladder to
+the counter) ~~is unchanged~~ has a measured shape since 11-01 (a 20-threadgroup dispatch leaves a core idle in every grid shape but 4x5x1; the FA's 80-threadgroup grid uses all 20 cores in strict rounds), mechanism open; (5) the other latency-bound families get the same treatment: a join, the simulator, a ladder to
 check - ~~fa decode first~~ fa decode DONE 10-31 night (section below: the PV MMA opcode 2868 was unpriced, the tile is at 68% of the
-MMA roof, stream 13% / barriers 7% / softmax 3.5%; open there: the one-per-port chain).
+MMA roof, stream 13% / barriers 7% / softmax 3.5%; open there: the one-per-port chain; 11-01: the barrier priced at 32 ns, the rest of the 7% is arrival skew, reproduced by random per-stream misses).
 
 
 ## FA decode: the join, the simulator, the ladder (2026-10-31 night, `exp/fa-decode-model`, worktree `llama.cpp-fa-model`)
@@ -1145,7 +1145,80 @@ body within 1.4% with no miss rule needed (it has 14 device loads). What remains
 rule itself; what the table should carry is the 22 ns tile-load latency (left at 37 in `latency.json` until a tile-load
 micro-probe measures it alone - the arm's own body prefers 37: 5.28 vs 4.72 at 22).
 
+**The barrier probe (2026-11-01, owner: "barrier [probe] it is then"; `bar_{mma,fma,stld,skew,dld}_b{0,1,2,4}` in
+`perf/agx-latency/kernels.metal`, results `fa-model-oct31/barrier-probe.txt`).** The gap list named the port's service rule as
+the understanding gap that would move the most rows and the barrier as the one place where every simdgroup on a port is ready at
+the same instant. The probe: one threadgroup per core at the FA tile's footprint (26208 B), four segments of work per iteration
+with 0 / 1 / 2 / 4 `threadgroup_barrier(mem_threadgroup)` placed evenly, the price of a barrier = the slope over B. Five forms:
+32 MMAs on 8 accumulators (pipe-bound), 256 FP32 FMAs on 8 chains (short-latency pipe), tile store -> barrier -> neighbour's tile
+load -> MMAs (the real producer/consumer, compiles to the PV opcode 2868 as the FA tile does), the MMA form with simdgroup 0 doing
+32 extra MMAs before the last barrier (arrival skew), and the MMA form with a DRAM pointer-chase load issued at the top of every
+segment and consumed an iteration later (outstanding device loads at the barrier). Two traps the MIR check caught before any run:
+**the compiler merges adjacent barriers with no threadgroup-memory op between them** (the mma/fma/skew bodies kept ONE fence of
+four until a scalar threadgroup store per segment was added), and a float accumulator tile cannot be loaded as a half tile.
+Forecast frozen first (header of `barrier-probe.txt`): mma 25-40 at 4 sg / 30-50 at 8, fma = mma within 10, stld 60-80, skew =
+mma + ~380 at every B, dld = mma (the alternative +110..200 per barrier).
+
+| form, one threadgroup per core (tg 18, see below) | per barrier at 1 sg/port (128 thr) | at 2 sg/port (256 thr) | two 4-sg threadgroups per core (tg 36) |
+|---|---|---|---|
+| mma (32 MMAs / 8 accumulators per iteration) | **31** | **33** | 29 |
+| fma (256 FP32 FMAs) | 33 | 35 | 31 |
+| stld (tile store -> barrier -> tile load -> MMAs) | 34 | -29 at B=1, +2 at B=2, +17 at B=4 | the same shape (-30 / 0 / 16) |
+| skew (sg 0 does 32 extra MMAs) | 32 (B=0 = mma + 356: sg 0's extra work, as forecast) | 33 (B=0 = mma + 329) | 33 at B=1, then a +230 ns jump at B>=2 (two skewed threadgroups phase-lock on port 0) |
+| dld (DRAM chase outstanding at every barrier) | 37 | 38 | 33 |
+
+**A barrier costs 32 ns, at one and at two simdgroups per port, for MMA-bound and FMA-bound work alike (no drain), with a DRAM
+load in flight (+5: the barrier does not wait for device loads), and a late simdgroup costs exactly its extra work - the others'
+wait is free.** Every forecast line held except stld, which was priced too high: the store -> load latency is paid at B=0 already,
+the barrier adds only the sync, and at two per port a barrier makes the store/load form FASTER (the two simdgroups on a port fall
+into phase and stop contending for the tile unit). So the FA ladder's ~150 ns per barrier is 32 ns of barrier and ~120 of
+arrival skew. The simulator now produces that from the mechanism: `nstream-sim.py --miss-random N` (each stream's device loads
+miss with probability 1/N, seeded per stream, instead of `--miss-every N`'s lockstep pattern that gives every simdgroup the same
+arrival time) with `--barrier-cost 32` (now the default, applied only under `--tg`):
+
+| rule | arm 3 (no barriers) sim / measured | arm 6 (no stream) sim / measured |
+|---|---|---|
+| lockstep misses (`--miss-every 4`), barrier 32 | 0.952 / 0.926 | 0.830 / 0.871 |
+| random misses (`--miss-random 4`), barrier 0 | 0.948 / 0.926 | 0.868 / 0.871 |
+| **random misses, barrier 32** | **0.930 / 0.926** | **0.869 / 0.871** |
+
+With the random-miss rule the eight-arm ladder reads: arms 1, 2, 3, 4, 6 within 2.2% of the measured ratio, arm 5 (mask) now
+over-priced (0.889 vs 0.966: the mask's small contiguous loads do not miss at the stream's rate - the rule needs a per-address
+term), arm 7 the replacement-cost arm as before. The absolute at 2/port is +7% (6.41 vs 5.99 us; seeds 2-3: 6.36-6.42) and at
+1/port +17% (9.96-10.10 vs 8.53): the random rule exposes more latency at one stream per port than the kernel sees, so the
+miss RATE at one per port is lower than 1/4 or the hardware hides part of it - the miss rule is still the open mechanism, now
+with the skew half of it settled.
+
+**The dispatch finding on the way (and the forecast it refuted).** The first probe runs at 20 threadgroups (one per core, the
+chip reports 20) read 4 simdgroups at 1.88x one simdgroup's time, against the Oct 30 record of a 4-simdgroup threadgroup at full
+speed. A threadgroup-count ladder: **18 equal threadgroups run at one threadgroup's speed, the 19th doubles the kernel time, steps
+again at 37 and 55**; display asleep (`pmset displaysleepnow`) or on, threadgroup memory 16-32 KB alike, MMA and FMA forms alike;
+with 2-simdgroup threadgroups the step is at 37 (ports fill by simdgroup), with 1-simdgroup threadgroups at 55 (three per core,
+the fourth shares a port). The frozen forecast (`fa-nwg18-forecast.txt`): if a compute dispatch gets 18 cores, the FA decode's 80
+threadgroups run in 5 rounds, nwg 18 is -11%, 19 is +5%, 24 and 16 are 0. **Measured (prod build, ud, 204800, two interleaved
+reps, `fa-nwg-ladder.txt`): nwg 16 +24.7%, 17 +17.6%, 18 +11.1%, 19 +5.6%, 20 = 3790 us, 24 +4.6%, 27 +9.5% - the 20-core
+in-order-rounds model (time = ceil(4 nwg / 20) rounds x 3200 / nwg chunk-units) within 1.6% on every arm, the 18-slot forecast
+refuted.** The FA kernel uses all 20 cores (so the 4-round chunk arithmetic of this section stands, 5.93 us at 2/port, 68% of the
+MMA roof, and nwg 20 is the best count: a partial last round is paid in full). What the probe saw is **the initial placement of a
+small grid**: a one-shot dispatch of 20 threadgroups puts two on one core and leaves a core idle in every grid shape tried
+(20x1x1, 1x20x1, 1x1x20, 10x2x1, 5x4x1, 1x4x5, 1x5x4, 2x10x1, 1x2x10) except 4x5x1, which fills all 20; an 80-threadgroup grid
+refills cores as they free and the imbalance only touches the last round. This is item (4) of "What this leaves" (the small-grid
+under-fill) with a measured shape and still no mechanism; a CPU gap between command buffers cannot test it (the clock drops in the
+gap and the slope method assumes a warm clock: +16% at 10 ms, 2.2x at 50). For the model: small grids (<= ~20 threadgroups per
+dispatch) are placed, not scheduled, and a per-op forecast at that size needs the placement, not the core count.
+
+What the barrier probe leaves: the miss rule at one per port (the rate, or what hides it); the mask arm's per-address term; the
+22 ns tile-load latency still not in the table; the placement mechanism for small grids (the 4x5 exception is the thread to pull:
+a grid-shape sweep at 20 threadgroups with the FA's real nwg knob would say whether a kernel can choose its shape).
+
+
 ## Log
+- 2026-11-01: the barrier probe (exp/fa-decode-model): a threadgroup barrier = 32 ns at 1 and 2 per port, no drain, no device-load
+  wait, a late simdgroup costs only its extra work; the compiler merges barriers with no tg-memory op between them; FA arm 3's
+  ~150/barrier = 32 + arrival skew, reproduced by nstream-sim --miss-random (arms 3/6 at 0.930/0.869 vs 0.926/0.871); on the way:
+  a 20-threadgroup dispatch fills 18 cores (steps 19/37/55 by threadgroup width), the FA nwg ladder REFUTED the 18-slot forecast
+  (the 80-threadgroup FA uses 20 cores in strict rounds, within 1.6%; nwg 20 stays) = the small-grid placement item with a shape,
+  no mechanism; stld at 2/port: barriers free. Section "The barrier probe" under FA decode.
 - 2026-10-31 night: FA decode (exp/fa-decode-model): residency ladder = GGML_FA_Q24_NSG 8 vs 4 (1.44x both kv); chunk join
   (fa-chunk-join.py) + barrier-synced nstream-sim (--tg); the PV MMA opcode 2868 (and 2864) was unpriced -> sim -28% -> -11%
   at 2/port, +7% at 1/port; bench: 2868 = 2884 in cost, dependent MMA pairs cost nothing extra (pipe not pipelined); the tile at
