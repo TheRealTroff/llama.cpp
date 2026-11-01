@@ -39,6 +39,10 @@ ap.add_argument('--miss-every', type=int, default=0, help='every Nth device load
 ap.add_argument('--barrier-cost', type=float, default=32.0, help='ns a threadgroup barrier costs beyond the sync: MEASURED 32 (2026-11-01 barrier probe: 31-35 at 1 and 2 per port, no drain, no device-load wait; the FA ladder arm 3 wants ~150 = this + arrival skew)')
 ap.add_argument('--miss-random', type=int, default=0, help='each device load of a stream misses with probability 1/N (stream latency --loads), seeded per stream: the arrival skew between the simdgroups of a threadgroup comes from here (--miss-every N is the same rate in lockstep: no skew)')
 ap.add_argument('--seed', type=int, default=1)
+ap.add_argument('--batch-lines', type=int, default=0, help='the batch-latency line model (2026-11-01): a stream\'s consecutive device loads come in groups of N that touch the same cache lines (the Turbo4 tile: four 8-byte slices of one row group); the first of a group opens the lines and pays --loads, the other N-1 are ready no earlier than that miss returns (hit-under-miss), groups of different rows overlap in flight. --miss-every N returned those N-1 at L1 latency while the line was still in flight')
+ap.add_argument('--batch-addr', action='store_true', help='the address-driven line model (2026-11-01): a device load opens new lines (pays --loads) when its base register tuple differs from the previous device load\'s or its immediate offset does not advance (a new row); otherwise it is a slice of lines already in flight and is ready when that miss returns. The FA chunk: the 16 K loads share one base and step 0..120 (one miss), the V loads come in four bases x two offsets twice, norms and mask rows are new lines')
+ap.add_argument('--batch-width', default='<4 x s16>', help='with --batch-addr: only device loads of this MIR width can open lines (the Turbo4 tile\'s 8-byte quant slices); narrower loads (row-header norms and scales, the f16 mask rows) are hits in lines already in flight or L2-resident. Empty = every load')
+ap.add_argument('--batch-phase', type=int, default=0, help='which load of the N starts a group (0 = the first device load of the body)')
 ap.add_argument('--dld-cost', type=float, default=0.0, help='candidate rule: each device load occupies its PORT for this many ns (a 256-B load per simdgroup through a per-port memory path); 0 = the pipe table slot')
 ap.add_argument('--dld-tgmem', type=float, default=0.0, help='candidate rule: each device load occupies the core-wide tile-traffic unit (--tgmem-core) for this many ns: the stream and the tile loads share the memory path (the no-stream arm halves the tile-load consumers stall, 2026-11-01)')
 ap.add_argument('--dld-core', type=float, default=0.0, help='candidate rule: each device load occupies a CORE-WIDE memory unit for this many ns (like --tgmem-core for tile traffic)')
@@ -64,7 +68,13 @@ for i in body:
     base = regs(rhs) if sub == 'DLD' else None
     act = sub == 'DLD' and '<4 x s32>' in t and base and len(base) == 1 and '_' in REG.search(rhs).group(1)
     if sub == 'DLD' and a.dld_cost > 0: cost = a.dld_cost
-    P.append(dict(d=d, u=u, sub=sub, pipe=pipe, cost=cost, lat=lat, act=act, op=i['op']))
+    base = None; off = 0
+    if sub == 'DLD':
+        ops = i['text'].partition(' = ')[2].split(' :: ')[0]
+        base = tuple(re.findall(r'\$r\d+(?:_r\d+)*', ops)); imms = re.findall(r'(?<![\w$])(-?\d+)(?![\w])', ops)
+        off = int(imms[-2]) if len(imms) >= 2 else 0
+        mw = re.search(r'load \(([^)]*)\)', i['text']); width = mw.group(1) if mw else ''
+    P.append(dict(d=d, u=u, sub=sub, pipe=pipe, cost=cost, lat=lat, act=act, op=i['op'], base=base, off=off, width=(width if sub == 'DLD' else '')))
 def run(N):
     pipe_free = defaultdict(float); port_free = defaultdict(float); xu_free = 0.0; tgm_free = 0.0; dld_free = 0.0
     st = [dict(k=k, port=k % a.ports, pc=0, it=0, last=-a.issue + (k * 131.0) % 400, ready={}, tst=[], wload=False, own=defaultdict(float), iter_end=[], w_op=0.0, w_res=0.0, w_own=0.0, w_bar=0.0, rng=random.Random(a.seed * 1000 + k), w_by=Counter(), prod={}) for k in range(N * a.ports)]
@@ -92,7 +102,18 @@ def run(N):
             if len(arr[1]) == a.tg: del bars[key]
         lat = p['lat']
         if p['sub'] == 'DLD':
-            if a.all_miss: lat = stream_lat
+            if a.batch_addr:
+                stream_ld = (not a.batch_width) or p['width'] == a.batch_width
+                new = stream_ld and (p['base'] != s.get('last_base') or p['off'] <= s.get('last_off', -1))
+                if stream_ld: s['last_base'] = p['base']; s['last_off'] = p['off']
+                if new: lat = stream_lat; s['line_ready'] = None
+                else: lat = MEM['device_l1']
+                s['nmiss'] = s.get('nmiss', 0) + (1 if new else 0); s['nld'] = s.get('nld', 0) + 1
+            elif a.batch_lines:
+                k = s.get('nld', 0); s['nld'] = k + 1
+                if (k + a.batch_phase) % a.batch_lines == 0: lat = stream_lat; s['line_ready'] = None   # opens the lines; its ready time is fixed below once start is known
+                else: lat = MEM['device_l1']
+            elif a.all_miss: lat = stream_lat
             elif a.miss_random:
                 lat = stream_lat if s['rng'].random() < 1.0 / a.miss_random else MEM['device_l1']
             elif a.miss_every:
@@ -123,6 +144,9 @@ def run(N):
         s['w_op'] += max(0.0, ready_ops - (s['last'] + a.issue)); s['w_res'] += start - max(t, s['last'] + a.issue); s['w_own'] += max(0.0, t - max(ready_ops, s['last'] + a.issue))
         port_free[port] = start + a.port_slot; s['last'] = start
         if p['sub'] in OWN and OWN[p['sub']] > 0: s['own'][p['sub']] = start + OWN[p['sub']]
+        if (a.batch_lines or a.batch_addr) and p['sub'] == 'DLD':
+            if s.get('line_ready') is None: s['line_ready'] = done_t   # the miss that opened the lines
+            elif (not a.batch_addr) or (not a.batch_width) or p['width'] == a.batch_width: done_t = max(done_t, s['line_ready'])   # a slice of the same lines: ready when the miss returns
         for c in p['d']: s['ready'][c] = done_t; s['prod'][c] = p['sub']
         if p['sub'] in ('TST2', 'TST16'): s['tst'].append(done_t)
         s['pc'] += 1
@@ -135,6 +159,7 @@ def run(N):
     nit = sum(s['it'] for s in st); waits = {k: sum(s[k] for s in st) / nit for k in ('w_op', 'w_res', 'w_own', 'w_bar')}
     wb = Counter()
     for s_ in st: wb.update(s_['w_by'])
+    if a.batch_addr: waits['misses'] = sum(s_.get('nmiss', 0) for s_ in st) / nit; waits['loads'] = sum(s_.get('nld', 0) for s_ in st) / nit
     waits['w_by'] = Counter({k: v / nit for k, v in wb.items()})
     span = max(s['iter_end'][-1] for s in st); n_ports = a.ports
     util = {k: (busy[k] / span) / (n_ports if not k.endswith('(core)') else 1) for k in busy}
@@ -145,4 +170,5 @@ for N in [int(x) for x in a.sgs.split(',')]:
     t_sg, util, w = run(N)
     print(f"{N:7d} {N * a.ports:8d} {t_sg:14.0f} {N * a.ports / t_sg * 1e3:12.1f}   " + ' '.join(f"{k} {v:4.2f}" for k, v in sorted(util.items(), key=lambda x: -x[1]) if v > 0.02)
           + f"   | per sg-iter: operand wait {w['w_op']:.0f} ns, own-unit wait {w['w_own']:.0f}, blocked by port/pipe {w['w_res']:.0f}, at barriers {w['w_bar']:.0f}, issuing {len(P) * a.issue:.0f}")
+    if a.batch_addr: print(f"      line model: {w['misses']:.1f} line-opening loads of {w['loads']:.0f} device loads per sg-iter")
     print('      operand wait by producer pipe (ns per sg-iter): ' + ' '.join(f"{k}:{v:.0f}" for k, v in w['w_by'].most_common(8)))

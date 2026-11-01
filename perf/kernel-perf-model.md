@@ -1262,9 +1262,49 @@ defined outside the hot loop, 490 ns at 1/port: spill fills and hoisted loads, t
 hit/miss mix (its 57 GB/s DRAM side is small; the probe's 36 MB ring is SLC-bound at 400-500 GB/s, so the ~30 ns per load is the
 SLC figure, not DRAM's). The mask arm is within 1% under the unit rule.
 
+**The batch-latency issue model, built (2026-11-01 evening, owner: "Build the batch-latency issue model in the sim";
+`nstream-sim.py --batch-lines N` / `--batch-addr` / `--batch-width`).** Two forms. `--batch-lines N` makes every Nth device load
+of a stream open lines (pays `--loads`) and the N-1 after it slices of those lines, ready no earlier than the miss returns
+(hit-under-miss; `--miss-every` returned them at L1 latency while the line was in flight). Built honestly it reproduces
+`--miss-every 4` to the digit (6369 / 9805 at 300 ns: the slices' consumers come after the miss's consumer anyway) and exposes the
+real unknown: which load of the four opens the lines moves 2/port by +-6% (`--batch-phase` 0 / 1 / 2 = 6369 / 5655 / 5980). That
+phase is not a knob, it is in the join: the chunk's **sixteen K loads share one base register and step their immediate offset 0,
+8, ..., 120** (one lane's 128 B of its eight rows: one miss, fifteen slices), the **V loads come in four base registers x two
+offsets, twice per chunk** (eight misses), and the norm (`s16`), scale (`<2 x s16>`) and mask (`<4 x s32>`) loads have bases of
+their own but are row-header bytes the V miss already fetched or L2-resident mask rows. `--batch-addr` reads that: a load opens
+lines when its base register tuple changes or its offset does not advance, `--batch-width '<4 x s16>'` (default) lets only the
+quant-slice loads open lines. The FA chunk then has 9 line-opening loads of 44 at 2/port and 36 of 83 at 1/port.
+
+| rule | 2/port (5.99) | 1/port (8.53) | arm 3 (0.926) | arm 5 (0.966) | arm 6 (0.871) | arm 1 (0.772) |
+|---|---|---|---|---|---|---|
+| `--miss-every 4 --loads 300` (the Oct 31 rule) | 6.37 (+6%) | 9.79 (+15%) | 0.952 | 0.905 | 0.830 | 0.764 |
+| `--batch-addr --loads 300` | **6.07 (+1%)** | 9.76 (+14%) | 0.960 | 0.980 | 0.843 | 0.755 |
+| `--batch-addr --loads 450` | 6.82 (+14%) | 12.1 (+42%) | 0.945 | 0.975 | 0.750 | 0.781 |
+| `--batch-addr`, every load opens (`--batch-width ''`) | 6.92 (+16%) | 11.5 (+35%) | 0.951 | 0.855 | 0.853 | 0.785 |
+| `--dld-tgmem 4`, no misses (the effective fit) | 5.91 (-1%) | 8.36 (-2%) | 0.926 | 0.956 | 0.867 | 0.766 |
+
+Reading: with the addresses in, the latency model lands the pick's residency within 1% at the chase latency (300; the probe's
+450 ns batch figure is too slow for the tile, whose K rows are consecutive keys the hardware prefetches better than a lane-strided
+ring), the mask arm comes right (its loads no longer open lines), and the stream arm is 3% under the measured saving. **What no
+latency-shaped rule reaches is one simdgroup per port: +14% here, +15% for the old rule, +35..42% with more latency, against -2%
+for the unit rule.** At one per port the sim's single in-order stream exposes ~1.2 us per chunk that the hardware hides, and the
+profile agrees with the hardware (303 ns of device-load-consumer stall per chunk at 1/port). Candidates, untested: the hardware
+issues past a load's consumer when that consumer is itself an independent chain (register scoreboarding per destination, which
+lets the extract chain of row group 2 run while group 1's miss is outstanding - the sim does this already), or the K loads of
+chunk i+1 are already in flight during chunk i's PV (the compiler hoists; the join's program order would show the K loads of the
+next chunk before the PV block - it does not, so the hardware would have to be doing it: a prefetcher on the sequential K rows).
+The unit rule stays the default for forecasts (it is within 2% everywhere and its skew comes out right); the line model is the
+mechanism-shaped one and is the one to extend when the one-per-port residual is understood. The sim prints the line count per
+iteration (`line model: 9.0 line-opening loads of 44`) so a rule change shows its miss count, not just its time.
+
+
 
 
 ## Log
+- 2026-11-01 evening: the batch-latency issue model built (nstream-sim --batch-lines / --batch-addr / --batch-width): the
+  address-driven line model (K: one base, offsets 0..120 = one miss + 15 slices; V: four bases x two offsets twice; norms/scales/
+  mask never open lines) lands 2/port within 1% at 300 ns and the mask arm right; 1/port stays +14% under every latency-shaped rule
+  (the unit rule -2%): the one-per-port residual is the open mechanism; unit rule stays the forecast default. Section above.
 - 2026-11-01 afternoon: the miss rule reconciled and probed (exp/fa-decode-model): the K/V loads' consumers stall 37 ns per chunk
   at 2/port (303 at 1/port) against the stream's 770 / 3300 cost - not latency at the consumers; one sim knob fits both residencies
   and six arms within 2% (each device load 4 ns on the core-wide tile unit, no misses: --dld-tgmem 4); the stream probe (tile-shaped

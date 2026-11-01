@@ -626,6 +626,12 @@ in their inputs; consume whole values; read the histogram.
   the immediate bfe 17165 is ~0.9 ns (2.33 is the register-offset form 17166) and 13555 is one issue slot + ~25 ns latency (its MIR
   text is `(invariant load ... addrspace 2)` - regexes wanting `(load` miss it). The simulator's MMA rule (nstream-sim --mma-fp32 8
   --mma-fp32-h 6: the MMA holds the FP32 pipe for most of its 10.6 ns) brought the six skinny ladders within 7% mean.
+- 2026-11-01 evening (the line model, perf/kernel-perf-model.md "The batch-latency issue model"): **a miss model's phase is in the
+  join, not in a knob** - the census join's device loads carry their base register and immediate offset; consecutive loads with one
+  base and advancing offsets are slices of lines already in flight (the FA chunk's 16 K loads = one miss), a base change or a
+  non-advancing offset is a new row, and narrow loads (`s16` norms, `<2 x s16>` scales, `<4 x s32>` mask) are header bytes or
+  L2-resident and never open lines. A width-blind rule opened 28 of 44 loads and over-priced the stream; the width-filtered one opens
+  9. Print the miss count beside the time whenever a miss rule changes.
 - 2026-11-01 afternoon (the stream probe, perf/kernel-perf-model.md "The miss rule, reconciled and probed"): **a load probe must
   copy the kernel's load SHAPE, not its byte count** - the Turbo4 tile's load instruction reads 8 rows with four lanes per row on the
   same 8-byte slice (~9 lines); one-row-per-lane (33 lines) read 5x the unit cost and piled up on shared lines. Three codegen traps on
