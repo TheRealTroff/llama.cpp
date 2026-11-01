@@ -46,7 +46,7 @@ using namespace metal;
 #else
 #define TR_IC(ic) (ic)
 #endif
-// GGML_METAL_FORM=<n>: the same hook for REAL (byte-identical) source forms under test: 2 = the q4_0 SoA skinny tile's dequant by bit trick (no converts,
+// GGML_METAL_FORM=<n>: the same hook for REAL (byte-identical) source forms under test: 3 = the q4_0 SoA skinny tile's dequant interleaved into the MMA steps (same arithmetic, two slices of prefetch); 2 = the q4_0 SoA skinny tile's dequant by bit trick (no converts,
 // no bit-field extracts: the core-wide convert/extract unit is the tile's busiest, perf/kernel-perf-model.md 2026-11-02); 1 = QK MMA order per 16-dim step =
 // the three accumulators' mk[0] products, then their mk[1] products (the pick issues each accumulator's pair back to back)
 #ifndef GGML_METAL_FORM
@@ -20128,6 +20128,31 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_f32(
     uint q2 = packs[4*ibx + 2];
     uint q3 = packs[4*ibx + 3];
     ib += NK/32;
+#if GGML_METAL_FORM == 3
+    // FORM 3 (2026-11-02, perf/kernel-perf-model.md 'q4_0 skinny bit-trick'): the same arithmetic on a different SCHEDULE. The dequant of slice
+    // t+1 is spread over the eight MMA steps of slice t (one half4 per step) instead of running as a block at the top of the k-step, and the
+    // weight words are fetched two slices ahead so the device latency is still covered by a whole k-step. The three streams of a port then
+    // offer the MMA unit and the per-port pipes a steady mix instead of a convoy (profile: issue table = 90% of the wall at the ceiling).
+    const uint4 shifts = uint4(0, 4, 8, 12);
+    half4x4 ta0;
+    half4x4 ta1;
+    ta0[0] = (half4((uint4(q0)       >> shifts) & 0x0Fu) - 8.h)*dh;
+    ta0[1] = (half4((uint4(q0 >> 16) >> shifts) & 0x0Fu) - 8.h)*dh;
+    ta0[2] = (half4((uint4(q1)       >> shifts) & 0x0Fu) - 8.h)*dh;
+    ta0[3] = (half4((uint4(q1 >> 16) >> shifts) & 0x0Fu) - 8.h)*dh;
+    ta1[0] = (half4((uint4(q2)       >> shifts) & 0x0Fu) - 8.h)*dh;
+    ta1[1] = (half4((uint4(q2 >> 16) >> shifts) & 0x0Fu) - 8.h)*dh;
+    ta1[2] = (half4((uint4(q3)       >> shifts) & 0x0Fu) - 8.h)*dh;
+    ta1[3] = (half4((uint4(q3 >> 16) >> shifts) & 0x0Fu) - 8.h)*dh;
+    // slice 1's words (dequantized during slice 0's MMA steps)
+    if (NK < args.ne00) {
+        ibx = (FC_mul_mm_sk_probe == 2) ? (ib & 1u) : ib;
+        dh = *(device const half *)(row0 + 2*ibx);
+        q0 = packs[4*ibx + 0]; q1 = packs[4*ibx + 1]; q2 = packs[4*ibx + 2]; q3 = packs[4*ibx + 3];
+        ib += NK/32;
+    }
+    uint qn0 = q0, qn1 = q1, qn2 = q2, qn3 = q3; half dhn = dh;
+#endif
 
     float rp[64];
     for (short i = 0; i < FC_regpad; ++i) { rp[i] = float(packs[4*nblk - 1 - i]); }   // register ladder, see FC_regpad
@@ -20135,6 +20160,7 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_f32(
     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
         if (FC_regpad && (loop_k & 1023) == 0) { for (short i = 0; i < FC_regpad; ++i) { rp[i] += float(q0); } }
         // Expand each pack8 into two half4 vectors in sequential K order.
+#if GGML_METAL_FORM != 3
         half4x4 ta0;
         half4x4 ta1;
         if (FC_mul_mm_sk_probe == 1) {
@@ -20145,7 +20171,9 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_f32(
             ta1[2] = as_type<half4>(uint2(q3, q2)); ta1[3] = as_type<half4>(uint2(q0, q3));
             ta0[0][0] = dh;
         } else {
+#if GGML_METAL_FORM != 3
         const uint4 shifts = uint4(0, 4, 8, 12);
+#endif
 #if GGML_METAL_FORM == 2
         // bit-trick dequant (2026-11-02, perf/kernel-perf-model.md "No unknown units"): no int->half converts and no bit-field extracts, both of
         // which run on the core-wide convert/extract unit (the tile's busiest). A nibble n in the mantissa bits of 1024.0h (0x6400) is the half
@@ -20181,6 +20209,7 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_f32(
         ta1[3] = (half4((uint4(q3 >> 16) >> shifts) & 0x0Fu) - 8.h)*dh;
 #endif
         }
+#endif // GGML_METAL_FORM != 3 (the probe-1 / block-dequant if-else)
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -20216,6 +20245,15 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_f32(
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+#if GGML_METAL_FORM == 3
+        // prefetch slice t+2 while the MACs run (slice t+1's words are in q0..q3, dequantized below)
+        if (loop_k + 2*NK < args.ne00) {
+            ibx = (FC_mul_mm_sk_probe == 2) ? (ib & 1u) : ib;
+            dhn = *(device const half *)(row0 + 2*ibx);
+            qn0 = packs[4*ibx + 0]; qn1 = packs[4*ibx + 1]; qn2 = packs[4*ibx + 2]; qn3 = packs[4*ibx + 3];
+            ib += NK/32;
+        }
+#else
         // prefetch slice t+1 while the MACs run
         if (loop_k + NK < args.ne00) {
             ibx = (FC_mul_mm_sk_probe == 2) ? (ib & 1u) : ib;
@@ -20226,6 +20264,7 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_f32(
             q3 = packs[4*ibx + 3];
             ib += NK/32;
         }
+#endif
 
         threadgroup const half * lsma = sa + 16*sgitg*NK;
         threadgroup const half * lsmb = sb;
@@ -20241,7 +20280,18 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_f32(
 
             simdgroup_multiply_accumulate(mc[0], ma[0], mb, mc[0]);
             simdgroup_multiply_accumulate(mc[1], ma[1], mb, mc[1]);
+#if GGML_METAL_FORM == 3
+            {   // slice t+1, half4 number ik (the same arithmetic as the block form; ik is a constant after unrolling)
+                const uint wq = (ik < 2) ? q0 : (ik < 4) ? q1 : (ik < 6) ? q2 : q3;
+                const uint w  = (ik & 1) ? (wq >> 16) : wq;
+                const half4 v = (half4((uint4(w) >> shifts) & 0x0Fu) - 8.h)*dh;
+                if (ik < 4) { ta0[ik] = v; } else { ta1[ik - 4] = v; }
+            }
+#endif
         }
+#if GGML_METAL_FORM == 3
+        q0 = qn0; q1 = qn1; q2 = qn2; q3 = qn3; dh = dhn;
+#endif
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);

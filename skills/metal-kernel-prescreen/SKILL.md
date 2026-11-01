@@ -733,3 +733,8 @@ in their inputs; consume whole values; read the histogram.
   (mir2join marks one; the skinny loop is a dequant block plus an MMA block). Compare opcode counts between forms over the whole kernel.
 - **A unit's busy share is not its criticality.** Freeing 52 of a k-step's core-wide ops moved the time 2% where the simulator said 12-14%.
   Before building a form on a unit-share argument, price it with a deletion that only touches that unit, or accept the build as that probe.
+- **Software pipelining inside one stream needs the compiler's cooperation**: moving the dequant into the MMA block (FORM 3) produced loads, 16
+  contiguous MMAs, then the dequant - the same clusters in a new order, +8% at the ceiling. mir-check the MMA positions in the block before timing
+  an "interleaved" form; `simdgroup_barrier(mem_none)` does not pin the schedule.
+- **Read the profiler's issue share as a sum test**: issue table = 90% of the wall at three per port means the streams' table costs add with no
+  overlap; the stall column then names what is exposed inside that sum, not what sets the ceiling.

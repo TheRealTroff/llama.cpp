@@ -1534,7 +1534,23 @@ The lone-pad loss is the new form's longer chain (half2 shuffles, the shared shi
 as FORM 2 for the record; not adopted. Next for the body: the profiler on FORM 0 vs FORM 2 at the ceiling (where do the stalls move when 52
 core-wide ops leave and the time does not), and the skeleton ladder's no-MMA / no-A-store arms.
 
+**Profile of the two q4_0 forms and the interleaved schedule (2026-11-02; `perf/run-profile-form.sh`, `profile-q4bit-form{0,2}/`,
+`GGML_METAL_FORM=3`).** The per-instruction profiler on FORM 0 and FORM 2 at the ceiling: stall is 8.6 and 10.2 of the kernel's 100 shares, the
+issue table sums to 91 and 90. **At three streams per port the k-step equals the sum of the three streams' table issue costs** - the profiler's
+view of the ceiling is three in-order streams that never overlap. The 52 core-wide ops FORM 2 removed carried ~10 ns of stall per k-step; the
+wall moved 18-28 ns. Stall by class (FORM 0 -> 2, ns per k-step): MMA 16 -> 19, INT 11 -> 16, device load 11 -> 14, tile loads 7 -> 9, FP16 7 -> 8,
+extracts 5 -> 2, converts 5 -> 0, FP32 2 -> 7 (the 1038 scale op), top site both times the 16-byte weight load. The convoy reading (the barriers
+pull the streams into phase, so dequant phases and MMA phases alternate core-wide) motivated FORM 3: the next slice's dequant spread over the MMA
+steps with the weight words fetched two slices ahead (same arithmetic, byte-identical). The compiler kept the 16 MMAs contiguous and put the
+dequant after them; measured **+8% at the ceiling, +12% at pad 4096, +15% lone** (sim +46%). Not adopted, kept for the record. The no-barrier
+deletion arm (-5.2% at the ceiling) already said barriers are not the convoy's cause; the deletion ladder's resistance (no single arm above 12%)
+and the issue-table identity say the ceiling is a composition of the body's own serial structure at three streams, and the skeleton harness (sim
+within 4% of its full body, no-MMA and no-A-store arms mispriced 4-6x) is the controlled place to take it apart. Two things stand from tonight
+as kernel levers with a priced cap: the pick's FA K-stream prefetch (330 ns per chunk, 5.5% of the FA call at 2 per port, from the RES arm), and
+FORM 2 in-graph on the q4 line (-2..-3% per ceiling call, +3.5% on lone-regime calls: net near zero, owner's call).
+
 ## Log
+- 2026-11-02: profiler on FORM 0 vs 2 at the ceiling: issue table = 90% of the wall, stall 9%; FORM 3 (interleaved dequant) +8% ceiling / +15% lone, not adopted; the ceiling is a composition no single deletion breaks; skeleton ladder next. Section above.
 - 2026-11-02 small hours: q4_0 SoA skinny bit-trick dequant (GGML_METAL_FORM=2): converts 32 -> 0, extracts 24 -> 4, k-step 161 -> 130 instr,
   measured -2% at the ceiling, +3.5% at the lone pad, forecast -14%: the convert/extract unit is busy, not critical; the sim's FORM 0 match was
   cancellation over the same ~11% body term as q3_K. Not adopted; profiler FORM 0 vs 2 is the next body probe. Section above.
