@@ -190,6 +190,45 @@ block 178.1 / 206.3 / 172.5 against 146 / 177 / 141 alone (29 + 11 + 6 per round
 What would make it less: width 4 is the byte-bound regime, and part of the excess may be the DRAM queue rather than the start
 position; then the blocks move by less than half of the forecast.
 
+### Result, forecast 2 on ud at width 8 (`opi-{ctl,ord}1-ud-d7-*`, one pair)
+
+Forecast: GDN input block 244 -> ~240, attention block no room. Measured: GDN input blocks -4.9 (q4_K, 29 per round), -6.5
+(q5_K, 12), -3.6 (iq4_xs, 6), -7.1 us (iq4_nl, 1) = -0.25 ms/round; the attention block's thirteen format variants (1-4 per
+round each) between -22.9 and +11.6 us, net +0.01 ms. Anchors 29.51 / 29.49 t/s, sha `ce826d8a3cbd` on all four runs. As forecast.
+
+### Result, forecast 3 (width 4; `opi-*-{q4,ud}-d3-*`, q4 two pairs, ud one pair)
+
+| width 4 | control | chains first | forecast | verdict |
+|---|--:|--:|--:|---|
+| q4 GDN input block (48.5/rd) | 158.8 / 159.0 | 164.1 / 165.3 | 136-142 | **refuted** (+5.8 us) |
+| q4 attention block (16.2/rd) | 209.9 / 209.7 | 209.9 / 211.6 | 184-195 | **refuted** (+1.0) |
+| ud GDN input block q4_K (29.3/rd) | 173.0 | 142.9 | 149-155 | direction right, larger than forecast (-30.1) |
+| ud GDN input block q5_K / iq4_xs (12.1 / 6.1) | 199.7 / 165.8 | 172.1 / 135.8 | - | -27.7 / -30.0 |
+| ud attention block, eleven variants | | | - | -6..-17 us each, one +0.4 |
+| q4 round | 33.57 / 33.51 t/s | 33.47 / 33.54 t/s | -1.4..-2.0% | **refuted** (no change) |
+| ud round | 32.01 t/s, mode-2 round 102.4 ms | 31.58 t/s, 104.9 ms | -1.0..-1.5% | blocks -1.6 ms/round as forecast, **the round did not follow** (one pair) |
+
+Shas `86213d038a29` (q4) and `ce826d8a3cbd` (ud) on every run. Reading:
+- The late start is not a property of the group; it depends on the line and the width. Four cells, one reorder: q4 width 8
+  -12.8 us, ud width 8 -5, q4 width 4 +5.8 (worse), ud width 4 -30. What separates the cells was not measured (the 48-row
+  kernel differs by line: plain q4_0 vs q8_0, and by width: skinny tile vs the width-4 route) - no cause is claimed.
+- **The graph-builder reorder is not a clean probe of order alone: it changes the partition after the block.** In mode 2 the
+  groups with no matmul sum to +2.7..+3.1 ms per decode round on every pair (q4 width 4: 52.6 / 53.0 -> 55.7 / 56.0; ud width 4:
+  59.7 -> 62.4). Most of it is a prefill-phase group `CONCAT | ADD | SIGMOID` (332 us, 7-9.5 calls per decode round = the 8K
+  prompt's ubatches) that sat inside the `in_proj` group before and now stands alone; the rest is the small-op groups after the
+  attention block (`RMS_NORM | RMS_NORM | SET_ROWS` 68 -> 87 us, `ROPE | ROPE` 12 -> 20 us, 18-19 per round). At width 8 on q4
+  the run's group-wall sum still came out -0.7 ms/round (pairs -1.4 and -0.05); at width 4 it is +2.1 on q4. Mode 2 charges
+  every extra group an encoder start/end, so these are upper readings of the side effect, not its wall.
+- The ud width-4 round contradicts its own blocks (blocks -1.6 ms/round, anchor -1.3% t/s). One pair; a 1-2% t/s offset
+  between runs is machine state until a second pair says otherwise. Not resolved.
+
+**Status of the probe: branch only, default 0, NOT proposed.** What it established: dispatches of a group start in encode
+order, and at width 8 the law's two misses were that. What a lever needs before it is one: (a) the reorder done where it cannot
+change the partition - in the backend's group encode (hold a group's nodes, encode the small-grid matmuls first) instead of
+the graph builder; (b) bit 0 (the GDN block) alone, since bit 1's side effects sit in the attention small ops and its gain is
+q4-width-8 only; (c) interleaved pairs on the pick's controller config, where the ud width-4 gain (-30 us x 47 blocks = 1.4 ms
+of a ~100 ms round) would have to show in t/s.
+
 ## 6. Open
 
 - Width 4 (byte-bound): rates for the mv kernels, then the same score.
@@ -201,4 +240,6 @@ position; then the blocks move by less than half of the forecast.
 ## Log
 - 2026-11-10: opened. Law + scores + under-fill table from existing profile pairs; forecast 1 frozen (b6dbdf97e), run the same
   day: 6 of 13 inside the band, all misses optimistic, null refuted, ceiling ~3.8-3.9% of the width-8 round on both lines.
-  Forecast 2 (encode order) frozen.
+  Forecast 2 (encode order, 1356f97ff): late start confirmed at width 8 (q4 -12.8 / -11.0 us on the law's numbers, ud -5 as
+  forecast). Forecast 3 (width 4, 4619b0fa2): refuted on q4 (+5.8 us), ud blocks -30 us but the round did not follow; the
+  builder reorder changes the partition after the block. Probe not proposed; the lever needs a backend-side reorder.
