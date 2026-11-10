@@ -18513,6 +18513,11 @@ constant short FC_mul_mm_q5k [[function_constant(FC_MUL_MM + 10)]];
 // GGML_MM_SKINNY_PROBE (exp/issue-probes, 2026-10-26): 1 = no dequant (packed words reinterpreted as halves: same loads, same
 // MMA, the shift/mask/convert/scale ALU removed - garbage output); 2 = cached weights (every slice re-reads blocks 0/1 of its
 // row: same instructions, the weight stream leaves DRAM). Prices "fewer instructions" against "fewer bytes" on the q4_0 SoA tile.
+// GGML_MM_SKINNY_KS (perf/splitk-single-op.md): K slices of the split-K skinny forms; _v = 1 (the unsplit tile) where a
+// pipeline does not set it. ksm: 1 = slices inside the threadgroup (q4_0 SoA _ks kernel only), 2 = slices in the grid.
+constant short FC_mul_mm_sk_ks  [[function_constant(FC_MUL_MM + 17)]];
+constant short FC_mul_mm_sk_ksm [[function_constant(FC_MUL_MM + 18)]];
+constant short FC_mul_mm_sk_ks_v = is_function_constant_defined(FC_mul_mm_sk_ks) ? FC_mul_mm_sk_ks : (short) 1;
 constant short FC_mul_mm_sk_probe [[function_constant(FC_MUL_MM + 13)]];
 // GGML_MM_SKINNY_HALFB=1 (perf/kernel-perf-model.md 2026-11-01): the B activations arrive as the half copy the decode f16y path
 // already makes (kernel_cvt_f32_f16_cont into the scratch after dst) - the host passes half strides; the eight f32->half rounds
@@ -19570,8 +19575,15 @@ kernel void kernel_mul_mm_skinny_t(
     threadgroup a_t * sa = (threadgroup a_t *)(shmem);                           // NR0 x NK: 4096 B (half) / 8192 B (float)
     threadgroup a_t * sb = (threadgroup a_t *)(shmem + NR0*NK*sizeof(a_t));      // NK x 8: 1024 B (half) / 2048 B (float)
 
+    // split-K (FC_mul_mm_sk_ks_v > 1, perf/splitk-single-op.md): tgpig.y = tile*KS + slice, the slice walks K range
+    // [ks*ne00/KS, (ks+1)*ne00/KS) and writes its partial tile to plane ks of the bound dst (the scratch after the op's dst)
+    const int KS = FC_mul_mm_sk_ks_v;
+    const int ks = tgpig.y % (uint) KS;
+    const int nk = args.ne00/KS;
+    const int k0 = ks*nk;
+
     const int im = tgpig.z;
-    const int r0 = tgpig.y*NR0;
+    const int r0 = (tgpig.y / (uint) KS)*NR0;
     const int r1 = tgpig.x*NR1;
 
     const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
@@ -19590,7 +19602,7 @@ kernel void kernel_mul_mm_skinny_t(
     // stored SoA rows (GGML_TYPE_*_SOA, FC_mul_mm_soa): the row is addressed by (row pointer, block, 16-element
     // tile) through the mul_mm bodies' dequantize_soa_mm instead of a block pointer (perf/w6-verify-cliff.md)
     device const char * xrowc = src0 + args.nb01*(r0 + lr0) + offset0;
-    int kx = 32*il0; // this thread's first A element of the current slice
+    int kx = k0 + 32*il0; // this thread's first A element of the current slice
     // GGML_MM_SKINNY_IQ4LUT=1: the iq4_nl table staged once per threadgroup (64 B after sb)
     // (=4: the 256-entry byte-indexed pair table, 2 KB, four entries per thread)
     threadgroup char * slut = shmem + NR0*NK*sizeof(a_t) + NK*NR1*sizeof(a_t);
@@ -19630,7 +19642,7 @@ kernel void kernel_mul_mm_skinny_t(
         + args.nb13*i13
         + args.nb12*i12
         + args.nb11*(r1 + bcol)
-        + args.nb10*(BVL*bsx);
+        + args.nb10*(k0 + BVL*bsx);
 
     a8x8_t ma[2];
     a8x8_t mb;
@@ -19654,7 +19666,7 @@ kernel void kernel_mul_mm_skinny_t(
     SKINNY_DEQ2(kx, ta0, ta1);
     kx += NK;
 
-    for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+    for (int loop_k = 0; loop_k < nk; loop_k += NK) {
         if (FC_mul_mm_sk_probe != 3) { threadgroup_barrier(mem_flags::mem_threadgroup); }   // PROBE=3: no per-k-step barriers (timing arm, wrong results; perf/kernel-perf-model.md 2026-10-31)
 
         threadgroup a4_t * pa = (threadgroup a4_t *)(sa + ar*NK + 32*il0);
@@ -19706,7 +19718,7 @@ kernel void kernel_mul_mm_skinny_t(
         if (FC_mul_mm_sk_probe != 3) { threadgroup_barrier(mem_flags::mem_threadgroup); }   // PROBE=3: no per-k-step barriers (timing arm, wrong results; perf/kernel-perf-model.md 2026-10-31)
 
         // prefetch slice t+1 while the MACs below run
-        if (loop_k + NK < args.ne00) {
+        if (loop_k + NK < nk) {
             SKINNY_DEQ2(kx, ta0, ta1);
             kx += NK;
         }
@@ -19754,7 +19766,7 @@ kernel void kernel_mul_mm_skinny_t(
 
     if (sgitg == 0) {
         for (short j = tiitg; j < nr1; j += 32) {
-            device float * D = (device float *) dst + r0 + (r1 + j)*args.ne0 + im*args.ne1*args.ne0;
+            device float * D = (device float *) dst + r0 + (r1 + j)*args.ne0 + (im + ks)*args.ne1*args.ne0;
 
             for (short i = 0; i < nr0; ++i) {
                 D[i] = temp_all[i*NR1 + j];
@@ -20158,9 +20170,6 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_f32(
 //           threadgroup memory (the exp/kv-splitk form on the SoA rows)
 //   mode 2: the slice is a grid coordinate (tgpig.y = tile*KS + slice, the base threadgroup), partials go to the scratch after
 //           dst and kernel_mul_mm_splitk_combine sums them behind a barrier
-constant short FC_mul_mm_sk_ks  [[function_constant(FC_MUL_MM + 17)]];
-constant short FC_mul_mm_sk_ksm [[function_constant(FC_MUL_MM + 18)]];
-
 kernel void kernel_mul_mm_skinny_q4_0_soa_ks_f32(
         constant ggml_metal_kargs_mul_mm & args,
         device const char * src0,
