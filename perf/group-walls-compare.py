@@ -21,7 +21,14 @@ def short(k):
 
 
 def load(path):
-    groups, members, head, specprof = cg.parse_mode2(path)
+    groups, members, head, _ = cg.parse_mode2(path)
+    # the server prints a mid-run spec-prof window and a final one, and the kill races the final print: keep the window with
+    # the most rounds (run-w8-decomp.sh does the same), never the last line
+    specprof = {}
+    for ln in open(path, errors='replace'):
+        m = cg.SPECPROF.search(ln)
+        if m and int(m.group(2)) >= specprof.get(m.group(1), (0, 0.0))[0]:
+            specprof[m.group(1)] = (int(m.group(2)), float(m.group(3)))
     rounds = 1
     for gid, g in groups.items():
         if any(k.split()[1] == 'MUL_MAT' and k.split()[3].split(',')[1] == '248320' for k in members[gid]):
