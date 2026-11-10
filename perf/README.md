@@ -33,6 +33,30 @@ one level down, and it bit the `GGML_MV_EXT_V2` work on 2026-08-22.
 
 ## The prod pick
 
+**2026-11-10 midday (owner: "Agreed" to taking the reorder to adoption on ud): `exp/op-interaction` MERGED (`ef285eba7`) and
+`LLAMA_QWEN35_CHAIN_FIRST=1` PICKED on the ud line (BI class; q4 unchanged).** The graph builder expands the two 48-row GDN
+projections before the GDN input projection, so the group's short chains are encoded first; dispatches of a concurrency group
+start in encode order (`op-interaction.md` section 5), and a chain encoded behind the big member started late. Same nodes, same
+kernels, same bytes. ud at the controller config, one recorded pick trace replayed on the same tokens, control and reorder
+interleaved x4: 31.47 -> 31.71 t/s (+0.8%, ahead in 4 of 4 adjacent pairs, `dd4dce15de3b` x9, 365 picks, 0 desync); free-running
+benchprompt arms, interleaved x2: f16 600 +1.2%, Turbo4 600 +1.0%, Turbo4 300 +1.2%, canonical shas. Not on q4: with the same
+order its width-4 GDN block is 5.8 us slower (-0.2% t/s; cause not measured) though width 8 gains 12.8 us. **Mint
+`prodpick-nov10-chainfirst-{ud,q4}` (prod `ef285eba7`, binary 11-10 11:52, run 12:25-13:24):** ud f16 32.40 / 32.31 at 300
+(`9c53aaade052`), 32.21 / 32.29 at 600 (`86b6e9b02cf0`), partial 14.58, MTP 20.05, b1 13.20; Turbo4 32.56 at 300
+(`d180ae89f168`), 30.40 / 30.43 at 600 (`abc0c5af7300` x2), turbo4-b1 13.07. q4 f16 32.73 / 33.16 at 300 (`d2953fccfb41`),
+34.40 / 34.47 at 600 (`441120c66064`), partial 22.35 (`95fb10b8e7da`), MTP 24.13, b1 14.60; Turbo4 34.64 at 300
+(`f07b0f8c58e6`), 34.36 / 34.36 at 600 (`801cb0758d4e` x2), turbo4-b1 14.47 (`7c5254d01b12`). **Every sha = the small-hours mint's
+on both lines, the controller arms included (22/22); 0 `fuse-alias` hits; multi-slot split + classes PASS (short + long
+extents), vision one-slot + multi-slot PASS, both lines.** t/s against the small-hours mint: -1.1..-2.6% on EVERY arm of both
+lines, the no-speculation arms and the whole q4 line (no pick change) included - the machine at midday against a freshly
+rebooted one, cause not measured; this mint is a sha mint, the interleaved pairs above are the speed record. Replay gate
+`cfrg-nov10` (record under `LLAMA_QWEN35_CHAIN_FIRST=0`, replay x3 under the pick, 1200 tokens requested, the record's text ended
+at 947): `da1adb185635` x4, 315 picks, 0 desync, 0 past-trace (replays 30.05-30.15 vs the old-order record 29.64 t/s on the same
+tokens). The same merge carries the group-wall law, the shape and row ladders and `op-interaction.md` section 4c - why "more
+threadgroups for the small matmuls" is not a lever (re-measured on both lines, `exp/skinny-r16`, not merged). Serving picks the
+manifest up on its next launch. Logs `kvquant-experiments/results/prodpick-nov10-chainfirst-{ud,q4}.log`, `cfrg-nov10.log`,
+`fuse-quick/cfud-nov10-*`, `opinteract-nov10/`.
+
 **2026-11-10 small hours (owner: "New updates, both OS and Xcode ... run a smoketest to see if everything is in the same place"):
 macOS 27.0.1 -> 27.2.1 (26B131) and Xcode 27.1 -> 27.2 (27B52, Metal Toolchain 27B47, metal 32023.922). No pick change, no
 manifest change, no rebuild (binary 10-30 23:21, prod `97f6cffbb`): the served kernels are compiled at run time by the OS, so

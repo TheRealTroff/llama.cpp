@@ -406,7 +406,7 @@ Shas `86213d038a29` (q4) and `ce826d8a3cbd` (ud) on every run. Reading:
   q4 width 4 33.57 / 33.54 -> 33.51 / 33.47; ud width 4 31.58 x3 -> 32.01 / 31.94 / 31.72. Every cell's sign is the sign of its
   blocks. Prefill: 129.9 / 130.0 / 129.8 -> 129.8 / 129.8 / 129.6 prompt t/s on ud (the `CONCAT` group standing alone), -0.1%.
 
-**Status of the probe: branch only, default 0. `LLAMA_QWEN35_CHAIN_FIRST=1` (the GDN block only) is a candidate for the ud
+**Status (superseded the same day: PICKED on ud, see the controller-config block below).** ~~Status of the probe: branch only, default 0.~~ `LLAMA_QWEN35_CHAIN_FIRST=1` (the GDN block only) is a candidate for the ud
 line, byte-identical; not in the manifest - owner's call.** What it established: dispatches of a group start in encode order,
 and at width 8 the law's two misses were that. By line, bit 0 alone:
 - ud: width 4 -29 us per GDN input block = -1.4 ms of a ~98 ms round, +0.4..+1.4% t/s on three pairs; width 8 -0.25 ms/round,
@@ -429,7 +429,9 @@ order ctl ord ord ctl ctl ord ord ctl:
 prompt eval 130.0-130.4 t/s in every run. Free-running canonical arms (`run-prod-pick.sh`, benchprompt, order ctl ord ord ctl):
 f16 600 31.78 / 32.00 -> 32.33 / 32.21 (+1.2%, `86b6e9b02cf0` x4), Turbo4 600 30.27 / 30.17 -> 30.49 / 30.58 (+1.0%,
 `abc0c5af7300` x4), Turbo4 300 32.56 / 32.55 -> 32.98 / 32.91 (+1.2%, `d180ae89f168` x4): every sha is the mint record's.
-**In the ud manifest as a pick (BI class, `perf/pick.sh`); mint and replay gate: see the README's prod-pick block.** Bit 1 (k, v before q) is q4-width-8 only (-11 us x 16) and re-partitions the attention small ops: left out.
+**In the ud manifest as a pick (BI class, `perf/pick.sh`). Minted `prodpick-nov10-chainfirst-{ud,q4}` on prod `ef285eba7`: 22/22
+shas = the record on both lines, multi-slot and vision PASS; replay gate `cfrg-nov10` `da1adb185635` x4, 315 picks, 0 desync (the
+README's prod-pick block has the numbers).** Bit 1 (k, v before q) is q4-width-8 only (-11 us x 16) and re-partitions the attention small ops: left out.
 Why q4 at width 4 goes the other way was not measured.
 
 ## 6. Open
