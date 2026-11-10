@@ -23,6 +23,8 @@ BIN=$B/build/bin
 # read as a greedy acceptance rate rather than a teacher-forced wikitext statistic.
 W=${W:-/Users/troff/play/kvquant-experiments/data/wikitext-2-raw/wiki.test.raw}
 REF=${REF:-/Users/troff/play/Qwen3.8-27B-conv-q8_0.gguf}
+# the q8_0 reference lives on the offload share since 2026-11-10 (owner: weeks between runs); copy it back before a run
+[ -f "$REF" ] || { echo "$0: reference $REF is not on disk - restore it: cp /Volumes/offload/play-archive/models/$(basename "$REF") \"$REF\" (open 'smb://NUCLEAR/offload' mounts the share; sha256 beside it)" >&2; exit 2; }
 CHUNKS=${CHUNKS:-24}   # NB: only the reference arm honours it - in --kl-divergence mode the tool scores the base file's own chunk count
 CTX=${CTX:-2048}
 # KV cache types. REF_KV/KV default to f16 so the ONLY variable is the weights; set KV=turbo4
