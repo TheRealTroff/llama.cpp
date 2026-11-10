@@ -626,3 +626,116 @@ in their inputs; consume whole values; read the histogram.
   the immediate bfe 17165 is ~0.9 ns (2.33 is the register-offset form 17166) and 13555 is one issue slot + ~25 ns latency (its MIR
   text is `(invariant load ... addrspace 2)` - regexes wanting `(load` miss it). The simulator's MMA rule (nstream-sim --mma-fp32 8
   --mma-fp32-h 6: the MMA holds the FP32 pipe for most of its 10.6 ns) brought the six skinny ladders within 7% mean.
+- 2026-11-01 evening (the line model, perf/kernel-perf-model.md "The batch-latency issue model"): **a miss model's phase is in the
+  join, not in a knob** - the census join's device loads carry their base register and immediate offset; consecutive loads with one
+  base and advancing offsets are slices of lines already in flight (the FA chunk's 16 K loads = one miss), a base change or a
+  non-advancing offset is a new row, and narrow loads (`s16` norms, `<2 x s16>` scales, `<4 x s32>` mask) are header bytes or
+  L2-resident and never open lines. A width-blind rule opened 28 of 44 loads and over-priced the stream; the width-filtered one opens
+  9. Print the miss count beside the time whenever a miss rule changes.
+- 2026-11-01 afternoon (the stream probe, perf/kernel-perf-model.md "The miss rule, reconciled and probed"): **a load probe must
+  copy the kernel's load SHAPE, not its byte count** - the Turbo4 tile's load instruction reads 8 rows with four lanes per row on the
+  same 8-byte slice (~9 lines); one-row-per-lane (33 lines) read 5x the unit cost and piled up on shared lines. Three codegen traps on
+  the way: `ulong` loads merge into 16-byte loads (use `packed_ushort4` = the tile's `<4 x s16> align 2`), a runtime modulo for a ring
+  is ~130 ALU ops per iteration (power-of-two mask), and a tiny shared ring makes every simdgroup hit the same lines. **A simulator
+  knob that fits every arm within 2% can still be the wrong mechanism**: the 4 ns per-load unit rule fit both residencies and six
+  arms; the probe measured 1.6 ns, and the cost is exposed latency in the load->extract->MMA chain (~30 ns per load from SLC). Keep
+  such a rule labelled as a fit and measure the unit it names before building on it. The reconciliation first (no GPU) told which
+  probe to build: the per-site stall at the load consumers was 37 ns against a 770 ns stream cost, so the probe had to carry the
+  consumer chain, not just the loads.
+- 2026-11-01 (the barrier probe, perf/kernel-perf-model.md "The barrier probe"): **a micro-probe's residency is a measurement, not a
+  dispatch parameter** - 20 threadgroups on the 20-core M4 Pro put two on one core in most grid shapes (18 fill, the 19th doubles the
+  time; 2-sg threadgroups step at 37, 1-sg at 55), while an 80-threadgroup kernel uses all 20 in strict rounds: check the step with a
+  threadgroup-count ladder on the pipe-bound form before reading any "one per core" row, and run one-per-core rows at 18. Two
+  compiler traps for barrier probes: adjacent barriers with no threadgroup-memory op between them are merged (mir-check shows one
+  fence where the source has four - put a scalar tg store per segment), and a float accumulator tile does not load as a half tile.
+  A CPU gap between command buffers is not a placement test (the clock drops in the gap; the slope method needs a warm clock). The
+  finding itself: threadgroup_barrier = 32 ns at 1-2 per port, no drain, no wait for device loads, a late simdgroup costs only its
+  extra work; a kernel's measured per-barrier cost above 32 is arrival skew (model it with per-stream random misses, not a cost).
+- 2026-10-31 night (FA decode, perf/kernel-perf-model.md "FA decode"): **a new kernel family can emit MMA opcodes the pipe map has never
+  seen** - the FA tile's PV multiply (float score tile x half register pair) is opcode 2868, a register-pair form is 2864; both were
+  priced as f32 adds and the simulator was 28% short. Before trusting a simulator number on a new family, count the MMAs the
+  source has against the MMAs the join counts (fa-chunk-join.py prints both; mir-check.py's MMA class now holds 2884/860/2868/2864)
+  - a shortfall is an unpriced opcode, not a hardware finding. A kernel with inner loops needs the whole outer iteration in the
+  simulator (perf/fa-chunk-join.py expands one chunk from the per-block executed counts; the hot-block rule took one inner loop) and
+  a kernel with threadgroup barriers needs them synced (nstream-sim --tg N). Deletion arms that fill a matrix with a CONSTANT let
+  the compiler fold the MMAs that consume it (the FA arm 1 lost 93 QK MMAs with its tile loads): keep deleted operands
+  runtime-valued (probe 8: the tiles loaded once and reused). The matrix pipe is not pipelined (a dependent MMA pair costs what an
+  independent pair costs: mma_qk_chain2 probe), so reordering MMAs inside a chain cannot pay - forecast 'no gain', measured -0.3%.
+
+## Micro-probe construction and reading, learned 2026-11-01 evening (fa-decode-model, `perf/kernel-perf-model.md` "the one-per-port residual taken apart")
+
+- **Check the compiled loop before timing, every time** (`mir-check.py` + a position dump of the loop block): the compiler
+  (a) deleted whole loops whose tail read a tile the form never loaded (UB), (b) composed affine filler chains (`fma(h, a, b)`,
+  `(u >> 3) ^ k`) into a handful of ops - use `fma(x, x, b)` and `(u ^ k) + (u >> 5)`, (c) hoisted an MMA to sit right after its tile
+  load whatever the source order, (d) forwarded a stored tile to the following load of the same address when no barrier sat between
+  (the load vanished), (e) narrowed an 8x8 tile load to a 2-byte load when only `thread_elements()[0]` was used. The opcode in the
+  MIR is the probe's identity, not the source.
+- **Filler chains: four or more independent, and check the register pattern.** Two alternating chains were latency-bound at 2/port
+  (132.8 vs 119.4 ns for the same body with four chains), identical at one simdgroup.
+- **Freeze the forecast as the simulator's own number on the probe's MIR** (`mir2join.py` + `nstream-sim.py`) next to a hand model;
+  write it to the results file before the first GPU run. The scorers `perf/probe-rule-score.py` (every probe + the FA bodies) and
+  `perf/skinny-rule-score.py` (the six skinny ladders) take one rule string, so a candidate rule is judged on everything at once:
+  a rule that fixes the FA body and breaks the skinny ladders is a fit, not a mechanism.
+- **The profiler charges a wait to the instruction AFTER the one that waited** (`fa-wait-vs-stall.py --shift 1`): a load, its
+  consumer at 0 ns, the next instruction with the stall. Any per-producer stall attribution without the shift is off by one site.
+- **A deletion arm with the body intact beats one that removes work**: `GGML_METAL_PROBE_RES=1` (the runtime-compile probe hook: branch
+  `exp/fa-decode-model` eb8495914 only, not on prod) wraps the K/V key index to a
+  128-key window (one AND added) and priced the stream at 5.5% / 12.9% where the no-stream arm had folded 100 MMAs away with it.
+- zsh does not word-split `$VAR` in a command line: run multi-argument loops under `bash -c` or `bash <<'BASH'`; macOS bash has no
+  associative arrays (`declare -A`) - use python for tables.
+
+## Heterogeneous-stream and residency probes, learned 2026-11-01 night (the MMA port-hold ladder)
+
+- **Run every unit rule at 3 and 4 per port before believing it.** The 'MMA holds the port' rule fit 1 and 2 per port and failed by
+  filler class at 3-4 (`--threads 384 / 512` on the one-TG-per-core bench geometry). A rule that fits only the residencies it was fit
+  at is a fit, not a mechanism.
+- **Do the desk check before the probe**: counts x unit costs x streams against the measured ladder says whether the contradiction is
+  in the hardware or only in the simulator (here: four of six skinny tiles beat the strict sum, so the hardware).
+- **Heterogeneous kernels are bimodal across dispatches.** The simdgroup -> port placement is a per-dispatch state; the (sg & 4) split
+  gives one-plus-one per port in only some dispatches (4 of 20). bench reports min-of-reps, which lands on either mode: sample single
+  dispatches (`--reps 1 --n N,N`, 20 times) and read the modes. The fast mode is the overlap measurement, the slow mode is 'two MMA
+  streams on one port'. Homogeneous probes are immune; a real kernel with heterogeneous phases across simdgroups is not.
+- **Class-neutral consumers**: consume probe loads with FP32 adds (one issue slot each at every residency, never hidden under an MMA),
+  never with half->float converts (the core-wide convert unit saturates at 12-16 streams).
+- **Fixed per-slot addresses for memory fillers.** `((i + k) & 7)` rings let the compiler merge loads k and k+8 (16 requested, 9 kept);
+  `fr + k * 64` with a 16-slot ring per `(sg % 6)` region (6 x 4 KB fits the 26208 B smem) keeps every load. mir-check every time.
+- **An INT-only stream is the INT pipe's rate, an MMA + INT differential is not**: dense INT beside MMAs read 0.72-0.77 per op because
+  part of it hid under the MMAs; INT-only streams at 2-4 per port issue one op per 0.87-0.93 ns. Price pipes from single-class streams.
+- **FP16 does not dual-issue**: FP16-only and FP32-only streams are identical (one instruction per 0.63-0.65 ns per port at 2-4
+  streams); a sub-slot FP16 reading beside MMAs is FP16 hiding under the MMA, not a second issue slot.
+- **Use the deletion ladder as the in-situ check of a rule**: the sim's full-tile error can be small while its deletion delta is 3x the
+  measured one (arm 4: -12% hw, -38% sim) - cancelling errors. Score deletion ratios, not only totals.
+- `MIR_CHECK_DIR=... rm -rf` before a partial re-check deletes the other probes' MIR; re-run mir-check for the whole family or never rm.
+- zsh again: `$K` with a space-separated kernel list is one argument; `bash -c` or a heredoc.
+- **Core-wide vs per-port is one comparison**: time a single-class ring at 1 sg (`--tg 1 --threads 32`) and at one per port (`--tg 18 --threads 128`,
+  four streams per core). Equal = per port; 4x = a core-wide unit. Converts and the immediate bit-field extract 17165 are core-wide (one per clock
+  for the whole core); adds, xors, shifts, FP32, FP16 are per port at one per clock. Dense dequant bodies are bounded by that unit before the port.
+- **Rings of 8 independent accumulators** (`a_k = a_k OP a_{k+1}`) measure a class's issue rate without chain latency; xor rings fold (linear over
+  GF(2): 128 -> 75 kept), add rings do not. mir-check the count.
+- **Heterogeneous fillers must be light** (filler loop alone well under the MMA stream's 58 ns): a 16-step convert-heavy filler alone equals two
+  MMA streams, so the placement modes coincide and 20 dispatches say nothing. 8 steps separated them (fast mode 2 of 20).
+- **Pipe held vs stream stalled are different rules** (the store-forwarding shape again): dependent fma chains cannot tell them apart, mixed bodies
+  can. Test a hold rule on a body whose held-class ops are consumed late (`--fp32-queue`).
+- **Lines, not bytes.** A load or store costs the 128-B lines its 32 lanes touch on a core-wide line path (loads ~2.2 lines/ns, stores ~3.1), not the
+  bytes it moves: a 2-byte store at 16-B lane stride is 4 lines, a half4 at 64-B stride 16. The MIR shows the width, never the stride: take strided
+  footprints from the source. The compiler narrows a wide load whose other components are unused (uint4 -> s32), so consume every component.
+- **Store probes need an address ring and a loop-carried value.** Same-address stores are combined before they cost anything (16 stores in 13 ns at
+  four per port); a store loop with no other side effect is deleted; overlapping ring slots re-create the same-address case at high residency.
+- **Loops without MMAs can lose the hot-block pick**: mir2join takes the largest block, and a 15-25-instruction store loop loses to the prologue.
+  Check the chosen block's instruction count against mir-check, use `--block`.
+- **Every opcode in a body gets a class before the body is scored**: 17168 (bfe from a 16-bit source) and 17195 (16-bit shift) were 'INT per port' in
+  the table and are core-wide; a ring with the exact MIR operand shape (half-register source: `as_type<ushort2>(x)[0]`) is how an opcode gets its probe.
+- **Score the real kernel with its barriers** (`--tg N`): the skinny scorer ran barrier-free for a week; at three per port the two barriers are 5% of the k-step.
+- **Check the pipeline name before timing a form**: `type_a=q4_0_soa` at width 8 runs `kernel_mul_mm_skinny_q4_0_soa_f32`, not
+  `kernel_mul_mm_skinny_q4_0_f32`; the first ladder of the bit-trick form timed an untouched kernel (flat, void). test-backend-ops `test` prints
+  the pipeline per case; `perf` may not.
+- **Translate the real kernel with its runtime function constants** (`agx-nt-opt.py mir ... --cv 702=1 --cv 708=2 --cv 713=0 --cv 714=0` for the
+  skinny tiles: ne12, bsplit, probe, regpad; base FC_MUL_MM = 700) and build the whole-loop join by marking every loop block executed
+  (mir2join marks one; the skinny loop is a dequant block plus an MMA block). Compare opcode counts between forms over the whole kernel.
+- **A unit's busy share is not its criticality.** Freeing 52 of a k-step's core-wide ops moved the time 2% where the simulator said 12-14%.
+  Before building a form on a unit-share argument, price it with a deletion that only touches that unit, or accept the build as that probe.
+- **Software pipelining inside one stream needs the compiler's cooperation**: moving the dequant into the MMA block (FORM 3) produced loads, 16
+  contiguous MMAs, then the dequant - the same clusters in a new order, +8% at the ceiling. mir-check the MMA positions in the block before timing
+  an "interleaved" form; `simdgroup_barrier(mem_none)` does not pin the schedule.
+- **Read the profiler's issue share as a sum test**: issue table = 90% of the wall at three per port means the streams' table costs add with no
+  overlap; the stall column then names what is exposed inside that sum, not what sets the ceiling.

@@ -55,6 +55,8 @@ MEMRE = re.compile(r':: \((load|store) [^)]*\)[^\n]*?addrspace (\d)')
 def latency(i):
     op = i['op']; cls = CLS.get(op, 'UNPINNED'); t = i['text']
     m = MEMRE.search(t)
+    if not m and '%stack' in t:   # register spill traffic: a fill + store pair costs ~8.5 ns of the simdgroup (spill probes, fa decode 2026-10-31)
+        return (8.5, 'SPL') if '(load' in t else (1.0, 'DST')
     if m:   # a memory instruction: class by its operand, not the table
         kind, space = m.group(1), m.group(2)
         if kind == 'load' and space == '1': return {'cached': MEM['device_l1'], 'l2': MEM['device_l2'], 'dram': MEM['device_dram']}.get(a.loads) or float(a.loads), 'DLD'

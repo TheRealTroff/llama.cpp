@@ -19,7 +19,7 @@ subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', air, '-o', lib], check=Tr
 def kind(i_op, text):
     m = MEMRE.search(text)
     if m: return {'load': {'1': 'DLD', '3': 'TLD'}, 'store': {'1': 'DST', '3': 'TST'}}[m.group(1)].get(m.group(2), 'MEM')
-    if i_op in (2884, 860): return 'MMA'
+    if i_op in (2884, 860, 2868, 2864): return 'MMA'   # 2868 = the float-A x half-B MMA of the FA decode tile's PV (2026-10-31)
     if i_op == 466: return 'FENCE'
     return CLS.get(i_op, 'UNPINNED')
 for k in sys.argv[2:]:

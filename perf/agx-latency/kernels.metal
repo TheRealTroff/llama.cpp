@@ -1493,3 +1493,499 @@ kernel void op_x16_ctl(device const uint * d [[buffer(0)]], device float * o [[b
     device const ushort * ds = (device const ushort *) d; ushort l0 = ds[2*t], l1 = ds[2*t+1], l2 = ds[2*t+2], l3 = ds[2*t+3], l4 = ds[2*t+4], l5 = ds[2*t+5], l6 = ds[2*t+6], l7 = ds[2*t+7]; int y0 = int(d[t+8]), y1 = y0 + 1, y2 = y0 + 2, y3 = y0 + 3, y4 = y0 + 4, y5 = y0 + 5, y6 = y0 + 6, y7 = y0 + 7; const uint c = d[t+9];
     for (uint i = 0; i < n; ++i) { const uint tt = c + i; y0 += int(l0); y1 += int(l1); y2 += int(l2); y3 += int(l3); y4 += int(l4); y5 += int(l5); y6 += int(l6); y7 += int(l7); l0 ^= ushort(tt); l1 ^= ushort(tt); l2 ^= ushort(tt); l3 ^= ushort(tt); l4 ^= ushort(tt); l5 ^= ushort(tt); l6 ^= ushort(tt); l7 ^= ushort(tt); y0 += int(l0); y1 += int(l1); y2 += int(l2); y3 += int(l3); y4 += int(l4); y5 += int(l5); y6 += int(l6); y7 += int(l7); l0 ^= ushort(tt); l1 ^= ushort(tt); l2 ^= ushort(tt); l3 ^= ushort(tt); l4 ^= ushort(tt); l5 ^= ushort(tt); l6 ^= ushort(tt); l7 ^= ushort(tt); y0 += int(l0); y1 += int(l1); y2 += int(l2); y3 += int(l3); y4 += int(l4); y5 += int(l5); y6 += int(l6); y7 += int(l7); l0 ^= ushort(tt); l1 ^= ushort(tt); l2 ^= ushort(tt); l3 ^= ushort(tt); l4 ^= ushort(tt); l5 ^= ushort(tt); l6 ^= ushort(tt); l7 ^= ushort(tt); y0 += int(l0); y1 += int(l1); y2 += int(l2); y3 += int(l3); y4 += int(l4); y5 += int(l5); y6 += int(l6); y7 += int(l7); l0 ^= ushort(tt); l1 ^= ushort(tt); l2 ^= ushort(tt); l3 ^= ushort(tt); l4 ^= ushort(tt); l5 ^= ushort(tt); l6 ^= ushort(tt); l7 ^= ushort(tt); }
     o[t] = float(y0 ^ y1 ^ y2 ^ y3 ^ y4 ^ y5 ^ y6 ^ y7); }
+
+// ---- the FA decode tile's PV-form MMA (opcode 2868, fa decode 2026-10-31): A = a score tile loaded from threadgroup memory
+// (float 8x8 in the decode tile: 8 B per lane, stride 128), B = a register half 8x8 (the dequantized V pair per lane),
+// float accumulate. Throughput form: 4 distinct tiles x 4 accumulators per iteration (16 MMAs); latency form: one chain.
+#define PVLD4(M, P) simdgroup_load(M##0, P, 128, 0, false); simdgroup_load(M##1, P + 8, 128, 0, false); simdgroup_load(M##2, P + 16, 128, 0, false); simdgroup_load(M##3, P + 24, 128, 0, false);
+#define PVMMA4(A, C) simdgroup_multiply_accumulate(C##0, A, b0, C##0); simdgroup_multiply_accumulate(C##1, A, b1, C##1); simdgroup_multiply_accumulate(C##2, A, b2, C##2); simdgroup_multiply_accumulate(C##3, A, b3, C##3);
+kernel void mma_pvf32_regs_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], threadgroup half * sm [[threadgroup(0)]]) {
+    FILL_TG(sm)
+    threadgroup const float * sfc = (threadgroup const float *) sm;
+    simdgroup_float8x8 a0, a1, a2, a3; PVLD4(a, (sfc + 32 * (sg & 7)))
+    simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+4] & 1) * half(1e-3f)), b1 = make_filled_simdgroup_matrix<half, 8>(half(d[t+5] & 1) * half(1e-3f)), b2 = make_filled_simdgroup_matrix<half, 8>(half(d[t+6] & 1) * half(1e-3f)), b3 = make_filled_simdgroup_matrix<half, 8>(half(d[t+7] & 1) * half(1e-3f));
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8>(0.f), c01 = c00, c02 = c00, c03 = c00, c10 = c00, c11 = c00, c12 = c00, c13 = c00, c20 = c00, c21 = c00, c22 = c00, c23 = c00, c30 = c00, c31 = c00, c32 = c00, c33 = c00;
+    for (uint i = 0; i < n; ++i) { PVMMA4(a0, c0) PVMMA4(a1, c1) PVMMA4(a2, c2) PVMMA4(a3, c3) }
+    threadgroup float * sf = (threadgroup float *) sm; threadgroup_barrier(mem_flags::mem_threadgroup); float acc = 0.f;
+    STF4(c0) STF4(c1) STF4(c2) STF4(c3) o[t] = acc; }
+// the same with the tile RELOADED from threadgroup memory every iteration (the decode tile's pattern: 3 P tile loads per 12 MMAs)
+kernel void mma_pvf32_ld_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], threadgroup half * sm [[threadgroup(0)]]) {
+    FILL_TG(sm)
+    threadgroup const float * sfc = (threadgroup const float *) sm;
+    simdgroup_float8x8 a0, a1, a2, a3;
+    simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+4] & 1) * half(1e-3f)), b1 = make_filled_simdgroup_matrix<half, 8>(half(d[t+5] & 1) * half(1e-3f)), b2 = make_filled_simdgroup_matrix<half, 8>(half(d[t+6] & 1) * half(1e-3f)), b3 = make_filled_simdgroup_matrix<half, 8>(half(d[t+7] & 1) * half(1e-3f));
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8>(0.f), c01 = c00, c02 = c00, c03 = c00, c10 = c00, c11 = c00, c12 = c00, c13 = c00, c20 = c00, c21 = c00, c22 = c00, c23 = c00, c30 = c00, c31 = c00, c32 = c00, c33 = c00;
+    for (uint i = 0; i < n; ++i) { PVLD4(a, (sfc + 32 * (i & 7))) PVMMA4(a0, c0) PVMMA4(a1, c1) PVMMA4(a2, c2) PVMMA4(a3, c3) }
+    threadgroup float * sf = (threadgroup float *) sm; threadgroup_barrier(mem_flags::mem_threadgroup); float acc = 0.f;
+    STF4(c0) STF4(c1) STF4(c2) STF4(c3) o[t] = acc; }
+// latency: one dependent chain of the PV-form MMA (A a float tile in registers, B a register half tile)
+kernel void mma_pvf32_chain_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], threadgroup half * sm [[threadgroup(0)]]) {
+    FILL_TG(sm)
+    threadgroup const float * sfc = (threadgroup const float *) sm;
+    simdgroup_float8x8 a0; simdgroup_load(a0, sfc + 32 * (sg & 7), 128, 0, false);
+    simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+4] & 1) * half(1e-3f));
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f);
+    for (uint i = 0; i < n; ++i) { R16(simdgroup_multiply_accumulate(c0, a0, b0, c0);) }
+    threadgroup float * sw = (threadgroup float *) sm; threadgroup_barrier(mem_flags::mem_threadgroup); simdgroup_store(c0, sw + 64 * sg, 8); simdgroup_barrier(mem_flags::mem_threadgroup); o[t] = sw[64 * sg + (tid & 63)]; }
+// the QK-form pair (opcode 2884) as a dependent chain with the same 16-per-iteration shape, for the side-by-side
+kernel void mma_qk_chain_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], threadgroup half * sm [[threadgroup(0)]]) {
+    FILL_TG(sm)
+    simdgroup_half8x8 a0; simdgroup_load(a0, sm + 256 * (sg & 7), 8, 0, false);
+    simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+4] & 1) * half(1e-3f));
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f);
+    for (uint i = 0; i < n; ++i) { R16(simdgroup_multiply_accumulate(c0, a0, b0, c0);) }
+    threadgroup float * sw = (threadgroup float *) sm; threadgroup_barrier(mem_flags::mem_threadgroup); simdgroup_store(c0, sw + 64 * sg, 8); simdgroup_barrier(mem_flags::mem_threadgroup); o[t] = sw[64 * sg + (tid & 63)]; }
+// two interleaved dependent chains (the QK loop's A A B B order vs A B A B): does the second accumulator fill the first's latency?
+kernel void mma_qk_chain2_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], threadgroup half * sm [[threadgroup(0)]]) {
+    FILL_TG(sm)
+    simdgroup_half8x8 a0, a1; simdgroup_load(a0, sm + 256 * (sg & 7), 8, 0, false); simdgroup_load(a1, sm + 64 + 256 * (sg & 7), 8, 0, false);
+    simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+4] & 1) * half(1e-3f));
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f), c1 = make_filled_simdgroup_matrix<float, 8>(1.f);
+    for (uint i = 0; i < n; ++i) { R8(simdgroup_multiply_accumulate(c0, a0, b0, c0); simdgroup_multiply_accumulate(c1, a1, b0, c1);) }
+    threadgroup float * sw = (threadgroup float *) sm; threadgroup_barrier(mem_flags::mem_threadgroup); simdgroup_store(c0, sw + 64 * sg, 8); simdgroup_barrier(mem_flags::mem_threadgroup); float acc = sw[64 * sg + (tid & 63)];
+    simdgroup_store(c1, sw + 64 * sg, 8); simdgroup_barrier(mem_flags::mem_threadgroup); o[t] = acc + sw[64 * sg + (tid & 63)]; }
+
+// ---- register-spill pricing (fa decode 2026-10-31, owner: "60% is a lot"): the nsg 4 FA tile's chunk carries 148 stack fills,
+// priced by assumption as 37 ns L1 loads. A thread-private array indexed at runtime lives on the stack (MIR: loads/stores
+// `from %stack`), so these chains price a fill directly: dependent fill latency, store->fill round trip, fill throughput, and
+// a real spill (160 live accumulators against a 64-accumulator control).
+#define STK_FILL float arr[64]; for (uint k = 0; k < 64; ++k) arr[k] = as_type<float>(d[(t + k) & 1023]) * 1e-30f;
+kernel void stack_ld_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+    // dependent stack loads: the next index comes from the loaded value (fma + and + load per step)
+    STK_FILL float x = as_type<float>(d[t]) * 1e-30f, a = 1.0f + as_type<float>(d[t+2]) * 1e-30f;
+    LOOP(R16(x = fma(x, a, arr[as_type<uint>(x) & 63]);)) o[t] = x; }
+kernel void tgf_ld_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], threadgroup float * sm [[threadgroup(0)]]) {
+    // the same chain through threadgroup memory (the control: tg load latency measured 37 ns)
+    for (uint k = 0; k < 64; ++k) sm[t * 64 + k] = as_type<float>(d[(t + k) & 1023]) * 1e-30f;
+    float x = as_type<float>(d[t]) * 1e-30f, a = 1.0f + as_type<float>(d[t+2]) * 1e-30f;
+    LOOP(R16(x = fma(x, a, sm[t * 64 + (as_type<uint>(x) & 63)]);)) o[t] = x; }
+kernel void stack_rt_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+    // stack store -> dependent stack load round trip (a spill followed by its fill)
+    STK_FILL float x = as_type<float>(d[t]) * 1e-30f, a = 1.0f + as_type<float>(d[t+2]) * 1e-30f; uint j = t & 63;
+    LOOP(R16(arr[j] = x; j = (j + (as_type<uint>(x) >> 31) + 1) & 63; x = fma(arr[(j + 63) & 63], a, 1e-30f);)) o[t] = x; }
+kernel void stack_ld_indep4_u16(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+    // four independent stack-load chains: the fill throughput of one simdgroup
+    STK_FILL float x0 = as_type<float>(d[t]) * 1e-30f, x1 = x0 + 1e-30f, x2 = x0 + 2e-30f, x3 = x0 + 3e-30f, a = 1.0f + as_type<float>(d[t+2]) * 1e-30f;
+    LOOP(x0 = fma(x0, a, arr[as_type<uint>(x0) & 63]); x1 = fma(x1, a, arr[as_type<uint>(x1) & 63]); x2 = fma(x2, a, arr[as_type<uint>(x2) & 63]); x3 = fma(x3, a, arr[as_type<uint>(x3) & 63]);
+         x0 = fma(x0, a, arr[as_type<uint>(x0) & 63]); x1 = fma(x1, a, arr[as_type<uint>(x1) & 63]); x2 = fma(x2, a, arr[as_type<uint>(x2) & 63]); x3 = fma(x3, a, arr[as_type<uint>(x3) & 63]);
+         x0 = fma(x0, a, arr[as_type<uint>(x0) & 63]); x1 = fma(x1, a, arr[as_type<uint>(x1) & 63]); x2 = fma(x2, a, arr[as_type<uint>(x2) & 63]); x3 = fma(x3, a, arr[as_type<uint>(x3) & 63]);
+         x0 = fma(x0, a, arr[as_type<uint>(x0) & 63]); x1 = fma(x1, a, arr[as_type<uint>(x1) & 63]); x2 = fma(x2, a, arr[as_type<uint>(x2) & 63]); x3 = fma(x3, a, arr[as_type<uint>(x3) & 63]);)
+    o[t] = x0 + x1 + x2 + x3; }
+// a real spill: N live accumulators, every one updated per iteration (independent chains); 160 must spill, 64 fits
+#define ACC_DECL(N) float acc[N]; for (uint k = 0; k < N; ++k) acc[k] = as_type<float>(d[(t + k) & 1023]) * 1e-30f;
+#define ACC_STEP(N) _Pragma("clang loop unroll(full)") for (uint k = 0; k < N; ++k) acc[k] = fma(acc[k], a, b);
+#define ACC_OUT(N) float s = 0.f; for (uint k = 0; k < N; ++k) s += acc[k]; o[t] = s;
+kernel void spill160_u1(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+    float a = 1.0f + as_type<float>(d[t+2]) * 1e-30f, b = as_type<float>(d[t+1]) * 1e-30f; ACC_DECL(160) LOOP(ACC_STEP(160)) ACC_OUT(160) }
+kernel void spill64_u1(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+    float a = 1.0f + as_type<float>(d[t+2]) * 1e-30f, b = as_type<float>(d[t+1]) * 1e-30f; ACC_DECL(64) LOOP(ACC_STEP(64)) ACC_OUT(64) }
+kernel void spill112_u1(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+    float a = 1.0f + as_type<float>(d[t+2]) * 1e-30f, b = as_type<float>(d[t+1]) * 1e-30f; ACC_DECL(112) LOOP(ACC_STEP(112)) ACC_OUT(112) }
+
+// ---- the barrier probe (perf/kernel-perf-model.md, 2026-11-01: the FA ladder's arm 3 prices a chunk barrier at ~150 ns at one AND two
+// simdgroups per port, the lockstep store->barrier->load probe above at +25..30). One threadgroup per core (--smem 26208 = the FA tile's
+// footprint, --tg 20), --threads 32 / 128 / 256 = 1 / 4 / 8 simdgroups (= 0 / 1 / 2 per port). Per iteration four segments of work with
+// B = 0 / 1 / 2 / 4 threadgroup barriers placed evenly (B=1: after segment 4; B=2: after 2 and 4; B=4: after each) so the slope over B
+// is the price of one barrier with the work between barriers shrinking. Forms (PRE before the barrier, POST after):
+//   mma  : 8 MMAs on 8 independent accumulators per segment (pipe-bound, 94 ns at one per port) - the balanced sync + drain
+//   fma  : 64 FP32 FMAs on 8 chains per segment (short-latency pipe) - does the drain depend on the in-flight latency?
+//   stld : tile store -> barrier -> tile load of the neighbour's slot -> 8 MMAs on it (the real producer/consumer pattern)
+//   skew : mma, plus simdgroup 0 alone does 32 extra MMAs before the last barrier (arrival skew of one simdgroup per threadgroup)
+//   dld  : a DRAM pointer-chase load issued at the top of each segment, consumed one iteration later (hidden at B=0 if nothing drains
+//          outstanding device loads at a barrier) - does threadgroup_barrier(mem_threadgroup) wait for device loads?
+#define BMMA8(A) simdgroup_multiply_accumulate(c0, A, b0, c0); simdgroup_multiply_accumulate(c1, A, b1, c1); simdgroup_multiply_accumulate(c2, A, b2, c2); simdgroup_multiply_accumulate(c3, A, b3, c3); \
+    simdgroup_multiply_accumulate(c4, A, b0, c4); simdgroup_multiply_accumulate(c5, A, b1, c5); simdgroup_multiply_accumulate(c6, A, b2, c6); simdgroup_multiply_accumulate(c7, A, b3, c7);
+#define BFMA8 f0 = fma(f0, fa, fb); f1 = fma(f1, fa, fb); f2 = fma(f2, fa, fb); f3 = fma(f3, fa, fb); f4 = fma(f4, fa, fb); f5 = fma(f5, fa, fb); f6 = fma(f6, fa, fb); f7 = fma(f7, fa, fb);
+#define BFMA64 R8(BFMA8)
+#define BBAR(F) if (F) threadgroup_barrier(mem_flags::mem_threadgroup);
+#define BNONE
+#define BSTORE simdgroup_store(c0, sw + 64 * sg, 8);
+#define BLOADMMA simdgroup_load(a1, sw + 64 * nxt, 8, 0, false); BMMA8(a1)
+#define BSKEW if (sg == 0) { BMMA8(a0) BMMA8(a0) BMMA8(a0) BMMA8(a0) }
+#define BDLD(X) X = d[X];
+#define BARK(NAME, B, PRE0, PRE1, PRE2, PRE3, POST) \
+kernel void NAME (device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], constant uint & nbytes [[buffer(3)]], threadgroup half * sm [[threadgroup(0)]]) { \
+    FILL_TG(sm) \
+    threadgroup float * sw = (threadgroup float *) (sm + 4096); const uint nsg = tpg / 32; const uint nxt = (sg + 1) % nsg; \
+    simdgroup_half8x8 a0; simdgroup_load(a0, sm + 256 * (sg & 7), 8, 0, false); simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8>(0.f); \
+    simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+4] & 1) * half(1e-3f)), b1 = make_filled_simdgroup_matrix<half, 8>(half(d[t+5] & 1) * half(1e-3f)), b2 = make_filled_simdgroup_matrix<half, 8>(half(d[t+6] & 1) * half(1e-3f)), b3 = make_filled_simdgroup_matrix<half, 8>(half(d[t+7] & 1) * half(1e-3f)); \
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f), c1 = c0, c2 = c0, c3 = c0, c4 = c0, c5 = c0, c6 = c0, c7 = c0; \
+    float f0 = as_type<float>(d[t+8]) * 1e-30f, f1 = f0 + 1.f, f2 = f0 + 2.f, f3 = f0 + 3.f, f4 = f0 + 4.f, f5 = f0 + 5.f, f6 = f0 + 6.f, f7 = f0 + 7.f; \
+    const float fa = as_type<float>(d[t+16] & 0x3F7FFFFFu), fb = as_type<float>(d[t+17] & 0x3F7FFFFFu); \
+    uint x0 = d[t], x1 = d[t + 1024], x2 = d[t + 2048], x3 = d[t + 3072]; \
+    for (uint i = 0; i < n; ++i) { \
+        PRE0 BBAR(B >= 4) POST   PRE1 BBAR(B >= 2) POST   PRE2 BBAR(B >= 4) POST   PRE3 BBAR(B >= 1) POST } \
+    o[t] = c0.thread_elements()[0] + c1.thread_elements()[1] + c2.thread_elements()[0] + c3.thread_elements()[1] + c4.thread_elements()[0] + c5.thread_elements()[1] + c6.thread_elements()[0] + c7.thread_elements()[1] \
+         + f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + float(x0 ^ x1 ^ x2 ^ x3) + a1.thread_elements()[0]; }
+#define BTST(S) sw[640 + 32 * (S) + tid] = float(i);   /* one scalar store per segment: without a threadgroup-memory op between them the compiler merges the barriers into one (mir-check) */
+#define BARK_SET(B) \
+BARK(bar_mma_b##B,  B, BTST(0), BTST(1), BTST(2), BTST(3), BMMA8(a0)) \
+BARK(bar_fma_b##B,  B, BTST(0), BTST(1), BTST(2), BTST(3), BFMA64) \
+BARK(bar_stld_b##B, B, BSTORE, BSTORE, BSTORE, BSTORE, BLOADMMA) \
+BARK(bar_skew_b##B, B, BTST(0), BTST(1), BTST(2), BTST(3) BSKEW, BMMA8(a0)) \
+BARK(bar_dld_b##B,  B, BTST(0) BDLD(x0), BTST(1) BDLD(x1), BTST(2) BDLD(x2), BTST(3) BDLD(x3), BMMA8(a0))
+BARK_SET(0)
+BARK_SET(1)
+BARK_SET(2)
+BARK_SET(4)
+
+// ---- the stream probe (perf/kernel-perf-model.md, 2026-11-01): what does a device load cost the core? The FA decode simulator fits
+// both residencies and the ladder with ONE rule - each 8-byte-per-lane device load (256 B per simdgroup) holds a core-wide memory unit
+// for ~4 ns, no DRAM-miss term at all (the consumers sit 27-110 instructions behind). The probe reproduces the tile's load SHAPE
+// (turbo4_chunk_bytes_w): a load instruction reads 8 rows (lane row = lane/4) at the 132-B Turbo4 row stride, the four lanes of a row
+// the same 8-byte slice (4-way duplication), so one instruction touches 8 x 8 B over ~9 lines; four slices k=0..3 walk 32 B of the
+// row, four row groups cover 32 rows: 16 loads per iteration per simdgroup, simdgroups on distinct rows, rows advancing by
+// nsg x 32 per iteration inside a per-threadgroup ring of --bytes/18 bytes (262144 = 14.5 KB per core: L1-ish; 1048576 = 58 KB: L2;
+// 67108864 = 3.7 MB: streaming). Forms: loads only (strm_ld), + 32 MMAs on 8 accumulators (strm_ldmma, the FA mix), + 8 tile loads
+// (strm_ldtld: do device loads and tile loads share the unit?). One threadgroup per core (--tg 18 --smem 26208), --threads 32 / 128 /
+// 256 / 512 = 1 sg / 1 / 2 / 4 per port. The first shape tried (every lane its own row, 33 lines per instruction) is kept in
+// stream-probe.txt as the 'lane-per-row' rows: 8.5 ns per load core-wide at 1/port and a same-line pile-up beyond.
+#define SLDK(X, G, K) X[4 * (G) + (K)] = ushort4(*(device const packed_ushort4 *)(base + ((off + (sg * 32 + 8 * (G) + lr) * 132) & mask) + 8 * (K)));
+#define SLDG(X, G) SLDK(X, G, 0) SLDK(X, G, 1) SLDK(X, G, 2) SLDK(X, G, 3)
+#define SLD16(X) SLDG(X, 0) SLDG(X, 1) SLDG(X, 2) SLDG(X, 3)
+#define SCONSUME(X) xs ^= X[0] ^ X[1] ^ X[2] ^ X[3] ^ X[4] ^ X[5] ^ X[6] ^ X[7] ^ X[8] ^ X[9] ^ X[10] ^ X[11] ^ X[12] ^ X[13] ^ X[14] ^ X[15];
+#define STLD16 simdgroup_load(a0, sm + 64 * ((i + 0) & 15), 8, 0, false); simdgroup_load(a1, sm + 64 * ((i + 1) & 15), 8, 0, false); simdgroup_load(a2, sm + 64 * ((i + 2) & 15), 8, 0, false); simdgroup_load(a3, sm + 64 * ((i + 3) & 15), 8, 0, false); \
+    simdgroup_load(a4, sm + 64 * ((i + 4) & 15), 8, 0, false); simdgroup_load(a5, sm + 64 * ((i + 5) & 15), 8, 0, false); simdgroup_load(a6, sm + 64 * ((i + 6) & 15), 8, 0, false); simdgroup_load(a7, sm + 64 * ((i + 7) & 15), 8, 0, false); \
+    hs += a0.thread_elements()[0] + a1.thread_elements()[1] + a2.thread_elements()[0] + a3.thread_elements()[1] + a4.thread_elements()[0] + a5.thread_elements()[1] + a6.thread_elements()[0] + a7.thread_elements()[1];
+#define STRM(NAME, MMA, TLD) \
+kernel void NAME (device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], constant uint & nbytes [[buffer(3)]], threadgroup half * sm [[threadgroup(0)]]) { \
+    FILL_TG(sm) \
+    const uint lane = tid & 31; const uint lr = lane / 4; const uint tg = t / tpg; const uint nsg = tpg / 32; \
+    const uint span = 1u << (31 - clz((nbytes / 18) - 8192)); const uint mask = span - 1; const uint stride = nsg * 32 * 132;   /* power-of-two ring per threadgroup: a runtime modulo costs ~130 ALU ops per iteration */ \
+    device const char * base = (device const char *) d + tg * (nbytes / 18); \
+    uint off = 0; \
+    simdgroup_half8x8 a0, a1, a2, a3, a4, a5, a6, a7; simdgroup_load(a0, sm, 8, 0, false); a1 = a0; a2 = a0; a3 = a0; a4 = a0; a5 = a0; a6 = a0; a7 = a0; \
+    simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+4] & 1) * half(1e-3f)), b1 = make_filled_simdgroup_matrix<half, 8>(half(d[t+5] & 1) * half(1e-3f)), b2 = make_filled_simdgroup_matrix<half, 8>(half(d[t+6] & 1) * half(1e-3f)), b3 = make_filled_simdgroup_matrix<half, 8>(half(d[t+7] & 1) * half(1e-3f)); \
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f), c1 = c0, c2 = c0, c3 = c0, c4 = c0, c5 = c0, c6 = c0, c7 = c0; \
+    ushort4 xs = ushort4(0); half hs = 0.0h; ushort4 x[16]; \
+    for (uint i = 0; i < n; ++i) { \
+        SLD16(x) \
+        if (MMA) { BMMA8(a0) BMMA8(a0) BMMA8(a0) BMMA8(a0) } \
+        if (TLD) { STLD16 } \
+        SCONSUME(x) \
+        off += stride; if (off >= span) off -= span; } \
+    o[t] = float(xs.x ^ xs.y ^ xs.z ^ xs.w) + float(hs) + c0.thread_elements()[0] + c1.thread_elements()[1] + c2.thread_elements()[0] + c3.thread_elements()[1] + c4.thread_elements()[0] + c5.thread_elements()[1] + c6.thread_elements()[0] + c7.thread_elements()[1]; }
+STRM(strm_ld, 0, 0)
+STRM(strm_ldmma, 1, 0)
+STRM(strm_ldtld, 0, 1)
+
+// the stream's full path as the tile has it (turbo4_chunk_bytes_w + TR_PAIR_B): load -> pack the four ushorts into two words -> lane-variable
+// shift (sh = 8*(lane%4)) and mask to two bytes -> half2 pair (byte*norm, byte) as an MMA operand -> 2 MMAs per load. strm_ldxmma = the real
+// path; strm_xmma = the same with the words from registers (what deletion arm 6 does: bytes from the lane id); strm_ldmma above = loads +
+// MMAs with no extraction. (ldxmma - xmma) = what the stream costs in the tile's structure; (ldxmma - ldmma) = the extraction chain.
+#define SXTR(K) { const uint lo = (uint) x[K].x | ((uint) x[K].y << 16); const uint hi = (uint) x[K].z | ((uint) x[K].w << 16); \
+    ((thread half2 &) a0.thread_elements()) = half2((half) ((lo >> sh) & 0xFF) * nrm, (half) ((hi >> sh) & 0xFF)); \
+    simdgroup_multiply_accumulate(c##K, a0, b0, c##K); simdgroup_multiply_accumulate(c##K, a0, b1, c##K); }
+#define SX16 SXTR(0) SXTR(1) SXTR(2) SXTR(3) SXTR(4) SXTR(5) SXTR(6) SXTR(7) SXTR(8) SXTR(9) SXTR(10) SXTR(11) SXTR(12) SXTR(13) SXTR(14) SXTR(15)
+#define SREGWORDS(X) { _Pragma("clang loop unroll(full)") for (short k = 0; k < 16; ++k) { X[k] = ushort4((ushort)(lane + 5 * k + (i & 7)), (ushort)(lane * 3 + k), (ushort)(k * 7 + (i & 3)), (ushort)(lane ^ k)); } }
+#define STRMX(NAME, LD) \
+kernel void NAME (device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], constant uint & nbytes [[buffer(3)]], threadgroup half * sm [[threadgroup(0)]]) { \
+    FILL_TG(sm) \
+    const uint lane = tid & 31; const uint lr = lane / 4; const uint tg = t / tpg; const uint nsg = tpg / 32; const uint sh = 8 * (lane % 4); \
+    const uint span = 1u << (31 - clz((nbytes / 18) - 8192)); const uint mask = span - 1; const uint stride = nsg * 32 * 132; \
+    device const char * base = (device const char *) d + tg * (nbytes / 18); \
+    uint off = 0; const half nrm = half(d[t + 9] & 7) * half(1e-2f); \
+    simdgroup_half8x8 a0; simdgroup_load(a0, sm, 8, 0, false); \
+    simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+4] & 1) * half(1e-3f)), b1 = make_filled_simdgroup_matrix<half, 8>(half(d[t+5] & 1) * half(1e-3f)); \
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f), c1 = c0, c2 = c0, c3 = c0, c4 = c0, c5 = c0, c6 = c0, c7 = c0, c8 = c0, c9 = c0, c10 = c0, c11 = c0, c12 = c0, c13 = c0, c14 = c0, c15 = c0; \
+    ushort4 x[16]; \
+    for (uint i = 0; i < n; ++i) { \
+        if (LD) { SLD16(x) } else { SREGWORDS(x) } \
+        SX16 \
+        off += stride; if (off >= span) off -= span; } \
+    o[t] = c0.thread_elements()[0] + c1.thread_elements()[1] + c2.thread_elements()[0] + c3.thread_elements()[1] + c4.thread_elements()[0] + c5.thread_elements()[1] + c6.thread_elements()[0] + c7.thread_elements()[1] \
+         + c8.thread_elements()[0] + c9.thread_elements()[1] + c10.thread_elements()[0] + c11.thread_elements()[1] + c12.thread_elements()[0] + c13.thread_elements()[1] + c14.thread_elements()[0] + c15.thread_elements()[1]; }
+STRMX(strm_ldxmma, 1)
+STRMX(strm_xmma, 0)
+
+// ---- tile-load latency vs distance (2026-11-01 evening, the one-per-port residual of the FA decode model): one 8x8 half tile load per
+// iteration (op 13201, the FA tile's Q^T / K operand loads) from a per-simdgroup ring of 8 tiles, N independent FP32 fmas on four chains
+// between the load and its consumer (tll_alu: a half add through thread_elements; tll_mma: an MMA with the tile as A), or after the
+// consumer (tll_mmaq: load, MMA, fillers - does an MMA whose A operand is still in flight block issue?; tll_alu2: load, add, fillers =
+// the in-order control). Under the simulator's rules (issue blocks at a consumer whose operand is not ready) alu/mma read
+// max(L, ~0.8 N) + c and mmaq/alu2 read L + 0.8 N + c; a queued MMA would make mmaq read like mma. The FA body's tile loads sit 4-12
+// instructions ahead of their consumers, 0-5 other tile loads in between (nsg4-chunk.join), so N = 0..16 is the tile's range and
+// N = 32..96 finds the knee (L / 0.8).
+#define TLLF4 f0 = fma(f0, fa, fb); f1 = fma(f1, fa, fb); f2 = fma(f2, fa, fb); f3 = fma(f3, fa, fb);
+#define TLLF16 TLLF4 TLLF4 TLLF4 TLLF4
+#define TLLF0
+#define TLLF32 TLLF16 TLLF16
+#define TLLF64 TLLF32 TLLF32
+#define TLLF96 TLLF64 TLLF32
+#define TLL_SIG(NAME) kernel void NAME(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], constant uint & nbytes [[buffer(3)]], threadgroup half * sm [[threadgroup(0)]])
+#define TLL_HEAD FILL_TG(sm) simdgroup_half8x8 m0; simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+1] & 1) * half(1e-3f)); simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f); \
+    half h = half(d[t] & 7); float fa = float(d[t+2] & 1) * 0.5f + 0.5f, fb = float(d[t+3] & 1) * 1e-3f, f0 = float(d[t+4] & 1), f1 = f0 + 1.f, f2 = f0 + 2.f, f3 = f0 + 3.f; threadgroup const half * ring = sm + (sg & 7) * 512;
+#define TLL_TAIL o[t] = float(h) + f0 + f1 + f2 + f3 + c0.thread_elements()[0] + c0.thread_elements()[1];
+#define TLL_ALU h += m0.thread_elements()[0];
+#define TLL_MMA simdgroup_multiply_accumulate(c0, m0, b0, c0);
+#define TLL(NAME, A, B, C) TLL_SIG(NAME) { TLL_HEAD for (uint i = 0; i < n; ++i) { simdgroup_load(m0, ring + (i & 7) * 64, 8, 0, false); A B C } TLL_TAIL }
+#define TLL_SET(N) TLL(tll_alu_f##N, TLLF##N, TLL_ALU, ) TLL(tll_mma_f##N, TLLF##N, TLL_MMA, ) TLL(tll_mmaq_f##N, TLL_MMA, TLLF##N, ) TLL(tll_alu2_f##N, TLL_ALU, TLLF##N, )
+TLL_SET(0)
+TLL_SET(16)
+TLL_SET(32)
+TLL_SET(64)
+TLL_SET(96)
+
+// ---- k tile loads then k x m MMAs (2026-11-01 evening, the one-per-port residual): the FA chunk's pattern - a group of independent tile
+// loads from a per-simdgroup ring (16 tiles; the iteration's base advances, each load at a fixed offset from it), each feeding m MMAs into
+// m accumulators (B fixed), the next group right after. At one simdgroup the in-order model with a queue-free MMA says
+// T = L + k x m x 11.7 + ...; a group's latency hidden under the previous group's MMAs says T = max(L, k x m x 11.7). Forecast frozen from
+// each probe's own MIR (mir2join + nstream-sim). Ledger: a tail that reads a tile the form never loads is UB and the compiler deletes the loop.
+#define TLM_SIG(NAME) kernel void NAME(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], constant uint & nbytes [[buffer(3)]], threadgroup half * sm [[threadgroup(0)]])
+#define TLM_HEAD FILL_TG(sm) simdgroup_half8x8 m0, m1, m2, m3, m4, m5, m6, m7; simdgroup_half8x8 b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+1] & 1) * half(1e-3f)); \
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f), c1 = c0, c2 = c0, c3 = c0; threadgroup const half * ring = sm + (sg & 7) * 1024;
+#define TLM_TAIL o[t] = c0.thread_elements()[0] + c1.thread_elements()[1] + c2.thread_elements()[0] + c3.thread_elements()[1];
+#define TLM_LD(M, J) simdgroup_load(M, base + (J) * 64, 8, 0, false);
+#define TLM_M1(M) simdgroup_multiply_accumulate(c0, M, b0, c0);
+#define TLM_M2(M) simdgroup_multiply_accumulate(c0, M, b0, c0); simdgroup_multiply_accumulate(c1, M, b0, c1);
+#define TLM_M4(M) simdgroup_multiply_accumulate(c0, M, b0, c0); simdgroup_multiply_accumulate(c1, M, b0, c1); simdgroup_multiply_accumulate(c2, M, b0, c2); simdgroup_multiply_accumulate(c3, M, b0, c3);
+#define TLM_K1(MM) TLM_LD(m0, 0) MM(m0)
+#define TLM_K2(MM) TLM_LD(m0, 0) TLM_LD(m1, 1) MM(m0) MM(m1)
+#define TLM_K4(MM) TLM_LD(m0, 0) TLM_LD(m1, 1) TLM_LD(m2, 2) TLM_LD(m3, 3) MM(m0) MM(m1) MM(m2) MM(m3)
+#define TLM_K8(MM) TLM_LD(m0, 0) TLM_LD(m1, 1) TLM_LD(m2, 2) TLM_LD(m3, 3) TLM_LD(m4, 4) TLM_LD(m5, 5) TLM_LD(m6, 6) TLM_LD(m7, 7) MM(m0) MM(m1) MM(m2) MM(m3) MM(m4) MM(m5) MM(m6) MM(m7)
+#define TLM(K, M) TLM_SIG(tlm_k##K##_m##M) { TLM_HEAD for (uint i = 0; i < n; ++i) { threadgroup const half * base = ring + (i & 7) * 64; TLM_K##K(TLM_M##M) } TLM_TAIL }
+TLM(1, 1) TLM(1, 2) TLM(1, 4)
+TLM(2, 1) TLM(2, 2) TLM(2, 4)
+TLM(4, 1) TLM(4, 2) TLM(4, 4)
+TLM(8, 1) TLM(8, 2) TLM(8, 4)
+
+// ---- does an MMA hold its simdgroup's issue? (2026-11-01 evening): four independent register-operand MMAs (four accumulators, A/B fixed)
+// per iteration plus N independent fillers on four chains - FP32 fma (mmx_fN), INT shift/xor (mmx_iN), FP16 fma (mmx_hN). If the stream
+// issues nothing during an MMA's 16 clocks, T = 4 x 11.7 + N x (filler issue) + c; if fillers dual-issue under the MMAs, T = max(46.8, N x issue) + c,
+// per pipe. The FA chunk interleaves 365 MMAs with 607 INT and 382 FP32 ops per simdgroup; tll_mma's FP32 fillers after a load-waiting MMA cost 0.52-0.65 each.
+#define MMX_SIG(NAME) kernel void NAME(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], constant uint & nbytes [[buffer(3)]], threadgroup half * sm [[threadgroup(0)]])
+#define MMX_HEAD simdgroup_half8x8 a0 = make_filled_simdgroup_matrix<half, 8>(half(d[t] & 1) * half(1e-3f)), b0 = make_filled_simdgroup_matrix<half, 8>(half(d[t+1] & 1) * half(1e-3f)); \
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8>(0.f), c1 = c0, c2 = c0, c3 = c0; \
+    float fa = float(d[t+2] & 1) * 0.5f + 0.5f, fb = float(d[t+3] & 1) * 1e-3f, f0 = float(d[t+4] & 1), f1 = f0 + 1.f, f2 = f0 + 2.f, f3 = f0 + 3.f; \
+    uint u0 = d[t+5], u1 = d[t+6], u2 = d[t+7], u3 = d[t+8], uk = d[t+9] | 1u; half h0 = half(d[t+10] & 7), h1 = h0 + 1.0h, h2 = h0 + 2.0h, h3 = h0 + 3.0h, ha = half(d[t+11] & 1) * 0.5h + 0.5h, hb = half(d[t+12] & 1) * 1e-3h;
+#define MMX_TAIL o[t] = c0.thread_elements()[0] + c1.thread_elements()[1] + c2.thread_elements()[0] + c3.thread_elements()[1] + f0 + f1 + f2 + f3 + float(u0 ^ u1 ^ u2 ^ u3) + float(h0 + h1 + h2 + h3);
+#define MMX_MMA4 simdgroup_multiply_accumulate(c0, a0, b0, c0); simdgroup_multiply_accumulate(c1, a0, b0, c1); simdgroup_multiply_accumulate(c2, a0, b0, c2); simdgroup_multiply_accumulate(c3, a0, b0, c3);
+#define MMX_F4 f0 = fma(f0, fa, fb); f1 = fma(f1, fa, fb); f2 = fma(f2, fa, fb); f3 = fma(f3, fa, fb);
+#define MMX_I4 u0 = (u0 >> 3) ^ uk; u1 = (u1 >> 3) ^ uk; u2 = (u2 >> 3) ^ uk; u3 = (u3 >> 3) ^ uk;
+#define MMX_H4 h0 = fma(h0, ha, hb); h1 = fma(h1, ha, hb); h2 = fma(h2, ha, hb); h3 = fma(h3, ha, hb);
+#define MMX_R16(X) X X X X
+#define MMX_R32(X) MMX_R16(X) MMX_R16(X)
+#define MMX_R64(X) MMX_R32(X) MMX_R32(X)
+#define MMX(NAME, FILL) MMX_SIG(NAME) { MMX_HEAD for (uint i = 0; i < n; ++i) { MMX_MMA4 FILL } MMX_TAIL }
+MMX(mmx_f0, )
+MMX(mmx_f16, MMX_R16(MMX_F4)) MMX(mmx_f32, MMX_R32(MMX_F4)) MMX(mmx_f64, MMX_R64(MMX_F4))
+MMX(mmx_i16, MMX_R16(MMX_I4)) MMX(mmx_i32, MMX_R32(MMX_I4)) MMX(mmx_i64, MMX_R64(MMX_I4))
+MMX(mmx_h16, MMX_R16(MMX_H4)) MMX(mmx_h32, MMX_R32(MMX_H4)) MMX(mmx_h64, MMX_R64(MMX_H4))
+// mmx2: the same with NON-FOLDABLE filler chains (the affine fma(h, ha, hb) and (u >> 3) ^ k chains above were composed by the compiler into
+// a handful of ops; ledger): FP32 f = fma(f, f, fb), INT u = (u ^ uk) + (u >> 5) (3 ops), FP16 h = fma(h, h, hb).
+#define MMX2_F4 f0 = fma(f0, f0, fb); f1 = fma(f1, f1, fb); f2 = fma(f2, f2, fb); f3 = fma(f3, f3, fb);
+#define MMX2_I4 u0 = (u0 ^ uk) + (u0 >> 5); u1 = (u1 ^ uk) + (u1 >> 5); u2 = (u2 ^ uk) + (u2 >> 5); u3 = (u3 ^ uk) + (u3 >> 5);
+#define MMX2_H4 h0 = fma(h0, h0, hb); h1 = fma(h1, h1, hb); h2 = fma(h2, h2, hb); h3 = fma(h3, h3, hb);
+MMX(mmx2_f16, MMX_R16(MMX2_F4)) MMX(mmx2_f32, MMX_R32(MMX2_F4)) MMX(mmx2_f64, MMX_R64(MMX2_F4))
+MMX(mmx2_i16, MMX_R16(MMX2_I4)) MMX(mmx2_i32, MMX_R32(MMX2_I4)) MMX(mmx2_i64, MMX_R64(MMX2_I4))
+MMX(mmx2_h16, MMX_R16(MMX2_H4)) MMX(mmx2_h32, MMX_R32(MMX2_H4)) MMX(mmx2_h64, MMX_R64(MMX2_H4))
+
+// ---- two more consumer forms for the one-per-port residual (2026-11-01 evening). (a) the FA softmax's read: a FLOAT 8x8 tile (op 13249, <2 x s32>
+// per lane) loaded from a uniform threadgroup address (ulf_*: fixed per iteration modulo a 4-tile ring on the uniform path) or a register address
+// (rlf_*), N fp32 fillers, then an FP32 consumer of thread_elements - the latency the sim prices at 37 on 143 of the nsg 4 body's 263 tile loads.
+// (b) store forwarding: a half tile loaded then STORED to another threadgroup location in the next instruction (stf_*), N fillers after; if the store
+// waits for its data at issue, T = L + N x 0.65 + c (the sim's rule); if the store is queued and completes when the load returns (--store-fwd),
+// T = max(L, N x 0.65) + c. stfc_* = the control: load, N fillers, store.
+#define ULF_HEAD FILL_TG(sm) simdgroup_float8x8 g0; float fa = float(d[t+2] & 1) * 0.5f + 0.5f, fb = float(d[t+3] & 1) * 1e-3f, f0 = float(d[t+4] & 1), f1 = f0 + 1.f, f2 = f0 + 2.f, f3 = f0 + 3.f, acc = 0.f; \
+    threadgroup const float * fr = (threadgroup const float *) sm + (sg & 7) * 256;
+#define ULF_TAIL o[t] = acc + f0 + f1 + f2 + f3;
+#define ULF(NAME, ADDR, FILL) TLL_SIG(NAME) { ULF_HEAD for (uint i = 0; i < n; ++i) { simdgroup_load(g0, ADDR, 8, 0, false); FILL acc += g0.thread_elements()[0]; } ULF_TAIL }
+#define ULF_SET(N) ULF(ulf_f##N, fr + (i & 3) * 64, TLLF##N) ULF(rlf_f##N, fr + ((i * 5 + (uint) acc) & 3) * 64, TLLF##N)
+ULF_SET(0) ULF_SET(16) ULF_SET(32) ULF_SET(64)
+#define STF_HEAD FILL_TG(sm) simdgroup_half8x8 m0; float fa = float(d[t+2] & 1) * 0.5f + 0.5f, fb = float(d[t+3] & 1) * 1e-3f, f0 = float(d[t+4] & 1), f1 = f0 + 1.f, f2 = f0 + 2.f, f3 = f0 + 3.f; \
+    threadgroup const half * ring = sm + (sg & 7) * 1024; threadgroup half * dst = sm + (sg & 7) * 1024 + 512;
+#define STF_TAIL threadgroup_barrier(mem_flags::mem_threadgroup); o[t] = f0 + f1 + f2 + f3 + float(dst[tid & 31]);
+#define STF(NAME, A, B, C) TLL_SIG(NAME) { STF_HEAD for (uint i = 0; i < n; ++i) { simdgroup_load(m0, ring + (i & 7) * 64, 8, 0, false); A B C } STF_TAIL }
+#define STF_ST simdgroup_store(m0, dst + (i & 7) * 64, 8, 0, false);
+#define STF_SET(N) STF(stf_f##N, STF_ST, TLLF##N, ) STF(stfc_f##N, TLLF##N, STF_ST, )
+STF_SET(0) STF_SET(16) STF_SET(32) STF_SET(64)
+
+// ---- store-to-load forwarding in threadgroup memory (2026-11-01 night): the FA softmax reloads the score tile its own simdgroup just stored
+// (13249 <2 x s32> loads consumed at distance 1) and the profiler charges those consumers ~0 ns, where the plain float-tile load (ulf) is 47 ns.
+// stlf_same: store a float 8x8 tile, load the same address back, consume at distance 1; stlf_other: load an address nobody stored in the loop;
+// stlf_same_bar / stlf_other_bar: a threadgroup barrier between the store and the load (the tile's softmax has one); stlf_same_f16: 16 fp32 fillers
+// between store and load. If the load is served from the simdgroup's store queue, same ~ store + a few ns and other ~ store + 47.
+#define STLF_HEAD FILL_TG(sm) simdgroup_float8x8 g0, c0 = make_filled_simdgroup_matrix<float, 8>(float(d[t] & 3) * 0.25f); float acc = 0.f, fa = float(d[t+2] & 1) * 0.5f + 0.5f, fb = float(d[t+3] & 1) * 1e-3f, f0 = float(d[t+4] & 1), f1 = f0 + 1.f, f2 = f0 + 2.f, f3 = f0 + 3.f; \
+    threadgroup float * p = (threadgroup float *) sm + (sg & 7) * 512; threadgroup const float * q = p + 256;
+#define STLF_TAIL o[t] = acc + f0 + f1 + f2 + f3;
+#define STLF(NAME, MID, LDADDR) TLL_SIG(NAME) { STLF_HEAD for (uint i = 0; i < n; ++i) { simdgroup_store(c0, p + (i & 3) * 64, 8, 0, false); MID simdgroup_load(g0, LDADDR, 8, 0, false); acc += g0.thread_elements()[0]; ((thread float2 &) c0.thread_elements()).x += 1.0f; } STLF_TAIL }
+STLF(stlf_same, , p + (i & 3) * 64)
+STLF(stlf_other, , q + (i & 3) * 64)
+STLF(stlf_same_bar, threadgroup_barrier(mem_flags::mem_threadgroup);, p + (i & 3) * 64)
+STLF(stlf_other_bar, threadgroup_barrier(mem_flags::mem_threadgroup);, q + (i & 3) * 64)
+STLF(stlf_same_f16, TLLF16, p + (i & 3) * 64)
+STLF(stlf_other_f16, TLLF16, q + (i & 3) * 64)
+
+// ---- step 2 of the MMA port-hold attack (2026-11-01 night, perf/kernel-perf-model.md): do MEMORY-class instructions issue during an MMA's
+// 16 clocks? mmx2 (ALU fillers at 1-4 per port) said: FP32 fillers never hide (the float accumulate holds the FP32 pipe), FP16 and sparse INT
+// from partner streams half-hide, the stream itself issues nothing. The skinny tiles carry 24 tile loads + 12 2-byte stores + 4-14 device loads
+// per k-step. mmx3_*: four register MMAs per iteration (as mmx2) plus N memory ops at FIXED per-slot addresses (no address arithmetic, no CSE:
+// a first version with ((i + k) & 7) rings was merged to 9 loads by the compiler - ledger) with FP32-add consumers at the end of the iteration
+// (an FP32 add costs 0.6 ns at every residency and never hides under an MMA, mmx2 f-series).  T(mmx3) - T(mmx_f0) - N x 0.6 = the memory ops' cost.
+//   mmx3_tN  : N float 8x8 tile loads, 16-tile ring per (sg % 6) region (TLD 13237)     consumer facc += g.thread_elements()[0]
+//   mmx3_sN  : N 2-byte threadgroup stores of register halves, 64 B per store (TST2 14161)
+//   mmx3_SN  : N simdgroup_store of the a0 half tile to 16 fixed slots (TST16 14173)
+//   mmx3_dN  : N 4-byte per-lane device loads from a 4 KB L1-resident window (DLD 13555, one INT add each for the address) consumer facc += as_type<float>(v)
+// bench with --bytes 65536 (MMX_HEAD seeds from d[t+12], t up to 18 x 512).
+#define MX3_HEAD MMX_HEAD float facc = 0.f; threadgroup float * fr = (threadgroup float *) sm + (sg % 6) * 1024; threadgroup half * hr = sm + (sg & 7) * 1024; uint lane = tid & 31;
+#define MX3_TAIL o[t] = c0.thread_elements()[0] + c1.thread_elements()[1] + c2.thread_elements()[0] + c3.thread_elements()[1] + f0 + f1 + f2 + f3 + facc + float(hr[lane]);
+MMX_SIG(mmx3_t4) { FILL_TG(sm) MX3_HEAD simdgroup_float8x8 g0; simdgroup_float8x8 g1; simdgroup_float8x8 g2; simdgroup_float8x8 g3; for (uint i = 0; i < n; ++i) { MMX_MMA4 simdgroup_load(g0, fr + 0 * 64, 8, 0, false); simdgroup_load(g1, fr + 1 * 64, 8, 0, false); simdgroup_load(g2, fr + 2 * 64, 8, 0, false); simdgroup_load(g3, fr + 3 * 64, 8, 0, false); facc += g0.thread_elements()[0]; facc += g1.thread_elements()[0]; facc += g2.thread_elements()[0]; facc += g3.thread_elements()[0]; } MX3_TAIL }
+MMX_SIG(mmx3_S4) { FILL_TG(sm) MX3_HEAD  for (uint i = 0; i < n; ++i) { MMX_MMA4 simdgroup_store(a0, hr + 0 * 64, 8, 0, false); simdgroup_store(a0, hr + 1 * 64, 8, 0, false); simdgroup_store(a0, hr + 2 * 64, 8, 0, false); simdgroup_store(a0, hr + 3 * 64, 8, 0, false);  } MX3_TAIL }
+MMX_SIG(mmx3_t8) { FILL_TG(sm) MX3_HEAD simdgroup_float8x8 g0; simdgroup_float8x8 g1; simdgroup_float8x8 g2; simdgroup_float8x8 g3; simdgroup_float8x8 g4; simdgroup_float8x8 g5; simdgroup_float8x8 g6; simdgroup_float8x8 g7; for (uint i = 0; i < n; ++i) { MMX_MMA4 simdgroup_load(g0, fr + 0 * 64, 8, 0, false); simdgroup_load(g1, fr + 1 * 64, 8, 0, false); simdgroup_load(g2, fr + 2 * 64, 8, 0, false); simdgroup_load(g3, fr + 3 * 64, 8, 0, false); simdgroup_load(g4, fr + 4 * 64, 8, 0, false); simdgroup_load(g5, fr + 5 * 64, 8, 0, false); simdgroup_load(g6, fr + 6 * 64, 8, 0, false); simdgroup_load(g7, fr + 7 * 64, 8, 0, false); facc += g0.thread_elements()[0]; facc += g1.thread_elements()[0]; facc += g2.thread_elements()[0]; facc += g3.thread_elements()[0]; facc += g4.thread_elements()[0]; facc += g5.thread_elements()[0]; facc += g6.thread_elements()[0]; facc += g7.thread_elements()[0]; } MX3_TAIL }
+MMX_SIG(mmx3_S8) { FILL_TG(sm) MX3_HEAD  for (uint i = 0; i < n; ++i) { MMX_MMA4 simdgroup_store(a0, hr + 0 * 64, 8, 0, false); simdgroup_store(a0, hr + 1 * 64, 8, 0, false); simdgroup_store(a0, hr + 2 * 64, 8, 0, false); simdgroup_store(a0, hr + 3 * 64, 8, 0, false); simdgroup_store(a0, hr + 4 * 64, 8, 0, false); simdgroup_store(a0, hr + 5 * 64, 8, 0, false); simdgroup_store(a0, hr + 6 * 64, 8, 0, false); simdgroup_store(a0, hr + 7 * 64, 8, 0, false);  } MX3_TAIL }
+MMX_SIG(mmx3_t16) { FILL_TG(sm) MX3_HEAD simdgroup_float8x8 g0; simdgroup_float8x8 g1; simdgroup_float8x8 g2; simdgroup_float8x8 g3; simdgroup_float8x8 g4; simdgroup_float8x8 g5; simdgroup_float8x8 g6; simdgroup_float8x8 g7; simdgroup_float8x8 g8; simdgroup_float8x8 g9; simdgroup_float8x8 g10; simdgroup_float8x8 g11; simdgroup_float8x8 g12; simdgroup_float8x8 g13; simdgroup_float8x8 g14; simdgroup_float8x8 g15; for (uint i = 0; i < n; ++i) { MMX_MMA4 simdgroup_load(g0, fr + 0 * 64, 8, 0, false); simdgroup_load(g1, fr + 1 * 64, 8, 0, false); simdgroup_load(g2, fr + 2 * 64, 8, 0, false); simdgroup_load(g3, fr + 3 * 64, 8, 0, false); simdgroup_load(g4, fr + 4 * 64, 8, 0, false); simdgroup_load(g5, fr + 5 * 64, 8, 0, false); simdgroup_load(g6, fr + 6 * 64, 8, 0, false); simdgroup_load(g7, fr + 7 * 64, 8, 0, false); simdgroup_load(g8, fr + 8 * 64, 8, 0, false); simdgroup_load(g9, fr + 9 * 64, 8, 0, false); simdgroup_load(g10, fr + 10 * 64, 8, 0, false); simdgroup_load(g11, fr + 11 * 64, 8, 0, false); simdgroup_load(g12, fr + 12 * 64, 8, 0, false); simdgroup_load(g13, fr + 13 * 64, 8, 0, false); simdgroup_load(g14, fr + 14 * 64, 8, 0, false); simdgroup_load(g15, fr + 15 * 64, 8, 0, false); facc += g0.thread_elements()[0]; facc += g1.thread_elements()[0]; facc += g2.thread_elements()[0]; facc += g3.thread_elements()[0]; facc += g4.thread_elements()[0]; facc += g5.thread_elements()[0]; facc += g6.thread_elements()[0]; facc += g7.thread_elements()[0]; facc += g8.thread_elements()[0]; facc += g9.thread_elements()[0]; facc += g10.thread_elements()[0]; facc += g11.thread_elements()[0]; facc += g12.thread_elements()[0]; facc += g13.thread_elements()[0]; facc += g14.thread_elements()[0]; facc += g15.thread_elements()[0]; } MX3_TAIL }
+MMX_SIG(mmx3_S16) { FILL_TG(sm) MX3_HEAD  for (uint i = 0; i < n; ++i) { MMX_MMA4 simdgroup_store(a0, hr + 0 * 64, 8, 0, false); simdgroup_store(a0, hr + 1 * 64, 8, 0, false); simdgroup_store(a0, hr + 2 * 64, 8, 0, false); simdgroup_store(a0, hr + 3 * 64, 8, 0, false); simdgroup_store(a0, hr + 4 * 64, 8, 0, false); simdgroup_store(a0, hr + 5 * 64, 8, 0, false); simdgroup_store(a0, hr + 6 * 64, 8, 0, false); simdgroup_store(a0, hr + 7 * 64, 8, 0, false); simdgroup_store(a0, hr + 8 * 64, 8, 0, false); simdgroup_store(a0, hr + 9 * 64, 8, 0, false); simdgroup_store(a0, hr + 10 * 64, 8, 0, false); simdgroup_store(a0, hr + 11 * 64, 8, 0, false); simdgroup_store(a0, hr + 12 * 64, 8, 0, false); simdgroup_store(a0, hr + 13 * 64, 8, 0, false); simdgroup_store(a0, hr + 14 * 64, 8, 0, false); simdgroup_store(a0, hr + 15 * 64, 8, 0, false);  } MX3_TAIL }
+MMX_SIG(mmx3_s8) { FILL_TG(sm) MX3_HEAD  for (uint i = 0; i < n; ++i) { MMX_MMA4 hr[0 * 32 + lane] = h0; hr[1 * 32 + lane] = h1; hr[2 * 32 + lane] = h2; hr[3 * 32 + lane] = h3; hr[4 * 32 + lane] = h0; hr[5 * 32 + lane] = h1; hr[6 * 32 + lane] = h2; hr[7 * 32 + lane] = h3;  } MX3_TAIL }
+MMX_SIG(mmx3_d8) { FILL_TG(sm) MX3_HEAD  for (uint i = 0; i < n; ++i) { MMX_MMA4 { uint v = d[((0 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((1 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((2 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((3 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((4 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((5 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((6 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((7 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); }  } MX3_TAIL }
+MMX_SIG(mmx3_s16) { FILL_TG(sm) MX3_HEAD  for (uint i = 0; i < n; ++i) { MMX_MMA4 hr[0 * 32 + lane] = h0; hr[1 * 32 + lane] = h1; hr[2 * 32 + lane] = h2; hr[3 * 32 + lane] = h3; hr[4 * 32 + lane] = h0; hr[5 * 32 + lane] = h1; hr[6 * 32 + lane] = h2; hr[7 * 32 + lane] = h3; hr[8 * 32 + lane] = h0; hr[9 * 32 + lane] = h1; hr[10 * 32 + lane] = h2; hr[11 * 32 + lane] = h3; hr[12 * 32 + lane] = h0; hr[13 * 32 + lane] = h1; hr[14 * 32 + lane] = h2; hr[15 * 32 + lane] = h3;  } MX3_TAIL }
+MMX_SIG(mmx3_d16) { FILL_TG(sm) MX3_HEAD  for (uint i = 0; i < n; ++i) { MMX_MMA4 { uint v = d[((0 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((1 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((2 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((3 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((4 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((5 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((6 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((7 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((8 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((9 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((10 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((11 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((12 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((13 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((14 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((15 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); }  } MX3_TAIL }
+MMX_SIG(mmx3_s32) { FILL_TG(sm) MX3_HEAD  for (uint i = 0; i < n; ++i) { MMX_MMA4 hr[0 * 32 + lane] = h0; hr[1 * 32 + lane] = h1; hr[2 * 32 + lane] = h2; hr[3 * 32 + lane] = h3; hr[4 * 32 + lane] = h0; hr[5 * 32 + lane] = h1; hr[6 * 32 + lane] = h2; hr[7 * 32 + lane] = h3; hr[8 * 32 + lane] = h0; hr[9 * 32 + lane] = h1; hr[10 * 32 + lane] = h2; hr[11 * 32 + lane] = h3; hr[12 * 32 + lane] = h0; hr[13 * 32 + lane] = h1; hr[14 * 32 + lane] = h2; hr[15 * 32 + lane] = h3; hr[16 * 32 + lane] = h0; hr[17 * 32 + lane] = h1; hr[18 * 32 + lane] = h2; hr[19 * 32 + lane] = h3; hr[20 * 32 + lane] = h0; hr[21 * 32 + lane] = h1; hr[22 * 32 + lane] = h2; hr[23 * 32 + lane] = h3; hr[24 * 32 + lane] = h0; hr[25 * 32 + lane] = h1; hr[26 * 32 + lane] = h2; hr[27 * 32 + lane] = h3; hr[28 * 32 + lane] = h0; hr[29 * 32 + lane] = h1; hr[30 * 32 + lane] = h2; hr[31 * 32 + lane] = h3;  } MX3_TAIL }
+MMX_SIG(mmx3_d32) { FILL_TG(sm) MX3_HEAD  for (uint i = 0; i < n; ++i) { MMX_MMA4 { uint v = d[((0 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((1 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((2 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((3 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((4 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((5 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((6 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((7 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((8 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((9 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((10 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((11 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((12 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((13 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((14 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((15 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((16 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((17 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((18 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((19 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((20 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((21 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((22 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((23 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((24 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((25 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((26 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((27 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((28 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((29 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((30 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); } { uint v = d[((31 * 32 + lane) + (i & 15) * 1024) & 1023]; facc += as_type<float>(v); }  } MX3_TAIL }
+
+// ---- step 3 of the MMA port-hold attack (2026-11-01 night): HETEROGENEOUS streams on one port. The port is picked by simdgroup index with
+// sgs k and k+4 sharing a port (the (sg & 4) split of the mix matrix). mmxh_X: simdgroups with (sg & 4) == 0 run the four-MMA loop (as mmx_f0),
+// the others run a filler-only loop: X = i (16 x MMX2_I4 = 48 INT ops, ~35 ns alone), f (64 x MMX2_F4 = 64 fp32 fma, ~38 ns alone),
+// h (64 x MMX2_H4 = 64 FP16 fma, ~38 ns alone), t (16 float tile loads + 16 fp32 add consumers). The kernel's time is the slower stream's:
+// at 2/port (--threads 256) each port carries one MMA stream and one filler stream; if the filler class issues during the partner's MMAs the
+// time is ~T(mmx_f0 at 1/port) = 58, if not ~58 + the filler loop's own time. mmxo_X: every simdgroup runs the filler loop (its own time, --threads 128).
+#define MMXH_FILL_I MMX_R16(MMX2_I4)
+#define MMXH_FILL_F MMX_R64(MMX2_F4)
+#define MMXH_FILL_H MMX_R64(MMX2_H4)
+#define MMXH_DECL_T simdgroup_float8x8 g0, g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15; threadgroup float * fr = (threadgroup float *) sm + (sg % 6) * 1024; float facc = 0.f;
+#define MMXH_FILL_T simdgroup_load(g0, fr + 0 * 64, 8, 0, false); simdgroup_load(g1, fr + 1 * 64, 8, 0, false); simdgroup_load(g2, fr + 2 * 64, 8, 0, false); simdgroup_load(g3, fr + 3 * 64, 8, 0, false); simdgroup_load(g4, fr + 4 * 64, 8, 0, false); simdgroup_load(g5, fr + 5 * 64, 8, 0, false); simdgroup_load(g6, fr + 6 * 64, 8, 0, false); simdgroup_load(g7, fr + 7 * 64, 8, 0, false); simdgroup_load(g8, fr + 8 * 64, 8, 0, false); simdgroup_load(g9, fr + 9 * 64, 8, 0, false); simdgroup_load(g10, fr + 10 * 64, 8, 0, false); simdgroup_load(g11, fr + 11 * 64, 8, 0, false); simdgroup_load(g12, fr + 12 * 64, 8, 0, false); simdgroup_load(g13, fr + 13 * 64, 8, 0, false); simdgroup_load(g14, fr + 14 * 64, 8, 0, false); simdgroup_load(g15, fr + 15 * 64, 8, 0, false); facc += g0.thread_elements()[0]; facc += g1.thread_elements()[0]; facc += g2.thread_elements()[0]; facc += g3.thread_elements()[0]; facc += g4.thread_elements()[0]; facc += g5.thread_elements()[0]; facc += g6.thread_elements()[0]; facc += g7.thread_elements()[0]; facc += g8.thread_elements()[0]; facc += g9.thread_elements()[0]; facc += g10.thread_elements()[0]; facc += g11.thread_elements()[0]; facc += g12.thread_elements()[0]; facc += g13.thread_elements()[0]; facc += g14.thread_elements()[0]; facc += g15.thread_elements()[0];
+#define MMXH(X, DECL, TAILX) MMX_SIG(mmxh_##X) { FILL_TG(sm) MMX_HEAD DECL if (sg & 4) { for (uint i = 0; i < n; ++i) { MMXH_FILL_##X } } else { for (uint i = 0; i < n; ++i) { MMX_MMA4 } } MMX_TAIL TAILX } \
+    MMX_SIG(mmxo_##X) { FILL_TG(sm) MMX_HEAD DECL for (uint i = 0; i < n; ++i) { MMXH_FILL_##X } MMX_TAIL TAILX }
+MMXH(I, , ) MMXH(F, , ) MMXH(H, , ) MMXH(T, MMXH_DECL_T, o[t] += facc;)
+
+// ---- step 3b: is the simdgroup -> port mapping fixed? mmxh_X split the classes by (sg & 4) (k and k+4 share a port if port = k % 4). mmxhM_X_m1 /
+// _m2 split by (sg & 1) / (sg & 2): under port = k % 4 those put both MMA streams on ports 0,2 and both filler streams on 1,3, so the time is
+// mmx_f0 at two per port (97) whatever the hold rule; if the kernel time is bimodal across dispatches for every mask, the mapping is dynamic.
+#define MMXHM(X, M) MMX_SIG(mmxh_##X##_m##M) { FILL_TG(sm) MMX_HEAD if (sg & M) { for (uint i = 0; i < n; ++i) { MMXH_FILL_##X } } else { for (uint i = 0; i < n; ++i) { MMX_MMA4 } } MMX_TAIL }
+MMXHM(I, 1) MMXHM(I, 2) MMXHM(H, 1) MMXHM(H, 2)
+
+// ---- is INT slower than float? (2026-11-01 night, owner). Independent single-op streams: a ring of 8 accumulators where each step does
+// a_k = a_k OP a_{k+1} (one op per chain per step, the only dependency is the previous step), 16 steps per iteration = 128 ops; no MMAs.
+// rng_ia: uint add, rng_ix: uint xor, rng_is: uint (a >> 1) ^ b (two ops: 256 per iteration), rng_fa: float add, rng_fm: float fma, rng_ha: half add.
+#define RNG_SIG(NAME) kernel void NAME(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]])
+#define RNG_U8 uint a0 = d[t], a1 = d[t+1], a2 = d[t+2], a3 = d[t+3], a4 = d[t+4], a5 = d[t+5], a6 = d[t+6], a7 = d[t+7];
+#define RNG_F8 float a0 = float(d[t] & 7), a1 = float(d[t+1] & 7), a2 = float(d[t+2] & 7), a3 = float(d[t+3] & 7), a4 = float(d[t+4] & 7), a5 = float(d[t+5] & 7), a6 = float(d[t+6] & 7), a7 = float(d[t+7] & 7), fb = float(d[t+8] & 1) * 1e-3f;
+#define RNG_H8 half a0 = half(d[t] & 7), a1 = half(d[t+1] & 7), a2 = half(d[t+2] & 7), a3 = half(d[t+3] & 7), a4 = half(d[t+4] & 7), a5 = half(d[t+5] & 7), a6 = half(d[t+6] & 7), a7 = half(d[t+7] & 7);
+#define RNG_STEP(OP) a0 = OP(a0, a1); a1 = OP(a1, a2); a2 = OP(a2, a3); a3 = OP(a3, a4); a4 = OP(a4, a5); a5 = OP(a5, a6); a6 = OP(a6, a7); a7 = OP(a7, a0);
+#define RNG_16(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP) RNG_STEP(OP)
+#define OP_IA(x, y) ((x) + (y))
+#define OP_IX(x, y) ((x) ^ (y))
+#define OP_IS(x, y) (((x) >> 1) ^ (y))
+#define OP_FA(x, y) ((x) + (y))
+#define OP_FM(x, y) fma((x), (y), fb)
+#define OP_HA(x, y) ((x) + (y))
+#define RNG(NAME, DECL, OP, TAIL) RNG_SIG(NAME) { DECL for (uint i = 0; i < n; ++i) { RNG_16(OP) } TAIL }
+RNG(rng_ia, RNG_U8, OP_IA, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_ix, RNG_U8, OP_IX, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_is, RNG_U8, OP_IS, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_fa, RNG_F8, OP_FA, o[t] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;)
+RNG(rng_fm, RNG_F8, OP_FM, o[t] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;)
+RNG(rng_ha, RNG_H8, OP_HA, o[t] = float(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7);)
+
+// ---- which INT-class ops are CORE-WIDE? (2026-11-01 night). rng_is showed the immediate bfe/shift 17165 at one per clock for the whole core
+// (1 sg 211 ns, one per port 358, two per port 688: 4x and 8x the per-stream work). Rings as above with other ops: rng_sl = (a << 3) ^ b,
+// rng_sr = (a >> (b & 7)) ^ b (register shift), rng_cv = a + uint(float(b) * 0.5f) (int->float, fmul, float->int, add), rng_bf = extract_bits(a, 4, 8) ^ b.
+#define OP_SL(x, y) (((x) << 3) ^ (y))
+#define OP_SR(x, y) (((x) >> ((y) & 7u)) ^ (y))
+#define OP_CV(x, y) ((x) + uint(float(y) * 0.5f))
+#define OP_BF(x, y) (extract_bits((x), 4, 8) ^ (y))
+RNG(rng_sl, RNG_U8, OP_SL, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_sr, RNG_U8, OP_SR, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_cv, RNG_U8, OP_CV, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_bf, RNG_U8, OP_BF, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+
+// ---- the skinny tiles' FP32-class ops under an MMA (2026-11-01 night, owner: "probe the skinny"). q4_K dequant per element:
+// half(dl * float(q & mask) - ml) (the k-step's 32 x op 2276 + converts); q3_K: half(d * (float(q & 7) - 4)) (32 x op 3328). Fillers: 4 chains,
+// u_k += uk (per-port INT add), the expression, results accumulated in a half4 (one packed FP16 add per rep). mmxo_Q*: filler loop alone;
+// mmxh_Q*: MMA stream + filler stream per port (sample single dispatches, the fast mode is the measurement); mmx2_q*: 4 MMAs + fillers in-stream.
+// Forecast (frozen): if these ops are blocked by the MMA like FP32 fma (mmxh_F: 89.5 = 58 + 31), mmxh_Q fast mode = 58 + (mmxo_Q at 1/port - 11);
+// if not blocked, max(58, mmxo_Q) + a few ns.
+#define MMXQ_HEAD float dl = float(d[t+2] & 1) * 0.5f + 0.25f, ml = float(d[t+3] & 1) * 0.125f; half4 hs = half4(0.0h); uint uq = d[t+9] | 1u;
+#define MMXQ_TAIL o[t] += float(hs.x + hs.y + hs.z + hs.w);
+#define MMXQ_STEP u0 += uq; u1 += uq; u2 += uq; u3 += uq; hs += half4(half(dl * float(u0 & 15u) - ml), half(dl * float(u1 & 15u) - ml), half(dl * float(u2 & 15u) - ml), half(dl * float(u3 & 15u) - ml));
+#define MMXQ3_STEP u0 += uq; u1 += uq; u2 += uq; u3 += uq; hs += half4(half(dl * (float(u0 & 7u) - 4.0f)), half(dl * (float(u1 & 7u) - 4.0f)), half(dl * (float(u2 & 7u) - 4.0f)), half(dl * (float(u3 & 7u) - 4.0f)));
+#define MMXH_FILL_Q MMX_R16(MMXQ_STEP)
+#define MMXH_FILL_Q3 MMX_R16(MMXQ3_STEP)
+MMXH(Q, MMXQ_HEAD, MMXQ_TAIL) MMXH(Q3, MMXQ_HEAD, MMXQ_TAIL)
+MMX_SIG(mmx2_q16) { MMX_HEAD MMXQ_HEAD for (uint i = 0; i < n; ++i) { MMX_MMA4 MMX_R16(MMXQ_STEP) } MMX_TAIL MMXQ_TAIL }
+MMX_SIG(mmx2_q3_16) { MMX_HEAD MMXQ_HEAD for (uint i = 0; i < n; ++i) { MMX_MMA4 MMX_R16(MMXQ3_STEP) } MMX_TAIL MMXQ_TAIL }
+
+// lighter heterogeneous form (the 16-step Q filler alone is as slow as two MMA streams, so the placement modes coincide): 8 steps.
+#define MMX_R8(X) X X
+#define MMXH_FILL_Q8 MMX_R8(MMXQ_STEP)
+#define MMXH_FILL_Q38 MMX_R8(MMXQ3_STEP)
+MMXH(Q8, MMXQ_HEAD, MMXQ_TAIL) MMXH(Q38, MMXQ_HEAD, MMXQ_TAIL)
+
+// ---- the memory data path as a unit (2026-11-02 small hours, owner: "we can't have unknown units"). Single-class memory rings, 16 ops per
+// iteration, no MMAs: dldw1/2/4 = 16 per-lane device loads of uint / uint2 / uint4 (128 / 256 / 512 B per instruction) from a 16 KB L1-resident
+// window, consumer facc += as_type<float>(v.x); tldo16 = 16 float 8x8 tile loads (256 B each) with fadd consumers; tsto16 = 16 2-byte threadgroup
+// stores (64 B each); tstw16 = 16 16-byte-per-lane threadgroup stores (512 B each); mixo = 8 tile loads + 8 uint4 device loads (a shared unit sums,
+// separate units overlap). 1 sg vs one per port tells core-wide from per-port; the slope over 2-4 per port gives the unit's rate.
+#define MEM_SIG(NAME) kernel void NAME(device const uint * d [[buffer(0)]], device float * o [[buffer(1)]], constant uint & n [[buffer(2)]], uint t [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], constant uint & nbytes [[buffer(3)]], threadgroup half * sm [[threadgroup(0)]])
+#define MEM_HEAD FILL_TG(sm) float facc = 0.f; uint lane = tid & 31; threadgroup float * fr = (threadgroup float *) sm + (sg % 6) * 1024; threadgroup half * hr = sm + (sg & 7) * 1024; half h0 = half(d[t] & 7), h1 = h0 + 1.0h, h2 = h0 + 2.0h, h3 = h0 + 3.0h; float4 fv = float4(h0, h1, h2, h3);
+#define MEM_TAIL o[t] = facc + float(hr[lane]) + fr[lane];
+
+MEM_SIG(dldw1) { MEM_HEAD  for (uint i = 0; i < n; ++i) { { uint v = ((device const uint *) d)[((0 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v); } { uint v = ((device const uint *) d)[((1 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v); } { uint v = ((device const uint *) d)[((2 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v); } { uint v = ((device const uint *) d)[((3 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v); } { uint v = ((device const uint *) d)[((4 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v); } { uint v = ((device const uint *) d)[((5 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v); } { uint v = ((device const uint *) d)[((6 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v); } { uint v = ((device const uint *) d)[((7 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v); } { uint v = ((device const uint *) d)[((8 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v); } { uint v = ((device const uint *) d)[((9 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v); } { uint v = ((device const uint *) d)[((10 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v); } { uint v = ((device const uint *) d)[((11 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v); } { uint v = ((device const uint *) d)[((12 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v); } { uint v = ((device const uint *) d)[((13 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v); } { uint v = ((device const uint *) d)[((14 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v); } { uint v = ((device const uint *) d)[((15 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v); }  } MEM_TAIL }
+MEM_SIG(dldw2) { MEM_HEAD  for (uint i = 0; i < n; ++i) { { uint2 v = ((device const uint2 *) d)[((0 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint2 v = ((device const uint2 *) d)[((1 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint2 v = ((device const uint2 *) d)[((2 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint2 v = ((device const uint2 *) d)[((3 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint2 v = ((device const uint2 *) d)[((4 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint2 v = ((device const uint2 *) d)[((5 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint2 v = ((device const uint2 *) d)[((6 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint2 v = ((device const uint2 *) d)[((7 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint2 v = ((device const uint2 *) d)[((8 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint2 v = ((device const uint2 *) d)[((9 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint2 v = ((device const uint2 *) d)[((10 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint2 v = ((device const uint2 *) d)[((11 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint2 v = ((device const uint2 *) d)[((12 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint2 v = ((device const uint2 *) d)[((13 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint2 v = ((device const uint2 *) d)[((14 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint2 v = ((device const uint2 *) d)[((15 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); }  } MEM_TAIL }
+MEM_SIG(dldw4) { MEM_HEAD  for (uint i = 0; i < n; ++i) { { uint4 v = ((device const uint4 *) d)[((0 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((1 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((2 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((3 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((4 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((5 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((6 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((7 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((8 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((9 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((10 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((11 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((12 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((13 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((14 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((15 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); }  } MEM_TAIL }
+MEM_SIG(tldo16) { MEM_HEAD simdgroup_float8x8 g0; simdgroup_float8x8 g1; simdgroup_float8x8 g2; simdgroup_float8x8 g3; simdgroup_float8x8 g4; simdgroup_float8x8 g5; simdgroup_float8x8 g6; simdgroup_float8x8 g7; simdgroup_float8x8 g8; simdgroup_float8x8 g9; simdgroup_float8x8 g10; simdgroup_float8x8 g11; simdgroup_float8x8 g12; simdgroup_float8x8 g13; simdgroup_float8x8 g14; simdgroup_float8x8 g15; for (uint i = 0; i < n; ++i) { simdgroup_load(g0, fr + 0 * 64, 8, 0, false); simdgroup_load(g1, fr + 1 * 64, 8, 0, false); simdgroup_load(g2, fr + 2 * 64, 8, 0, false); simdgroup_load(g3, fr + 3 * 64, 8, 0, false); simdgroup_load(g4, fr + 4 * 64, 8, 0, false); simdgroup_load(g5, fr + 5 * 64, 8, 0, false); simdgroup_load(g6, fr + 6 * 64, 8, 0, false); simdgroup_load(g7, fr + 7 * 64, 8, 0, false); simdgroup_load(g8, fr + 8 * 64, 8, 0, false); simdgroup_load(g9, fr + 9 * 64, 8, 0, false); simdgroup_load(g10, fr + 10 * 64, 8, 0, false); simdgroup_load(g11, fr + 11 * 64, 8, 0, false); simdgroup_load(g12, fr + 12 * 64, 8, 0, false); simdgroup_load(g13, fr + 13 * 64, 8, 0, false); simdgroup_load(g14, fr + 14 * 64, 8, 0, false); simdgroup_load(g15, fr + 15 * 64, 8, 0, false); facc += g0.thread_elements()[0]; facc += g1.thread_elements()[0]; facc += g2.thread_elements()[0]; facc += g3.thread_elements()[0]; facc += g4.thread_elements()[0]; facc += g5.thread_elements()[0]; facc += g6.thread_elements()[0]; facc += g7.thread_elements()[0]; facc += g8.thread_elements()[0]; facc += g9.thread_elements()[0]; facc += g10.thread_elements()[0]; facc += g11.thread_elements()[0]; facc += g12.thread_elements()[0]; facc += g13.thread_elements()[0]; facc += g14.thread_elements()[0]; facc += g15.thread_elements()[0]; } MEM_TAIL }
+MEM_SIG(tsto16) { MEM_HEAD  for (uint i = 0; i < n; ++i) { facc += fv.x; h0 += 1.0h; hr[0 * 32 + lane] = h0; hr[1 * 32 + lane] = h1; hr[2 * 32 + lane] = h2; hr[3 * 32 + lane] = h3; hr[4 * 32 + lane] = h0; hr[5 * 32 + lane] = h1; hr[6 * 32 + lane] = h2; hr[7 * 32 + lane] = h3; hr[8 * 32 + lane] = h0; hr[9 * 32 + lane] = h1; hr[10 * 32 + lane] = h2; hr[11 * 32 + lane] = h3; hr[12 * 32 + lane] = h0; hr[13 * 32 + lane] = h1; hr[14 * 32 + lane] = h2; hr[15 * 32 + lane] = h3;  } MEM_TAIL }
+MEM_SIG(tstw16) { MEM_HEAD  for (uint i = 0; i < n; ++i) { facc += fv.x; fv.x += 1.0f; ((threadgroup float4 *) fr)[(0 * 32 + lane) & 255] = fv; ((threadgroup float4 *) fr)[(1 * 32 + lane) & 255] = fv; ((threadgroup float4 *) fr)[(2 * 32 + lane) & 255] = fv; ((threadgroup float4 *) fr)[(3 * 32 + lane) & 255] = fv; ((threadgroup float4 *) fr)[(4 * 32 + lane) & 255] = fv; ((threadgroup float4 *) fr)[(5 * 32 + lane) & 255] = fv; ((threadgroup float4 *) fr)[(6 * 32 + lane) & 255] = fv; ((threadgroup float4 *) fr)[(7 * 32 + lane) & 255] = fv; ((threadgroup float4 *) fr)[(8 * 32 + lane) & 255] = fv; ((threadgroup float4 *) fr)[(9 * 32 + lane) & 255] = fv; ((threadgroup float4 *) fr)[(10 * 32 + lane) & 255] = fv; ((threadgroup float4 *) fr)[(11 * 32 + lane) & 255] = fv; ((threadgroup float4 *) fr)[(12 * 32 + lane) & 255] = fv; ((threadgroup float4 *) fr)[(13 * 32 + lane) & 255] = fv; ((threadgroup float4 *) fr)[(14 * 32 + lane) & 255] = fv; ((threadgroup float4 *) fr)[(15 * 32 + lane) & 255] = fv;  } MEM_TAIL }
+MEM_SIG(mixo) { MEM_HEAD simdgroup_float8x8 g0; simdgroup_float8x8 g1; simdgroup_float8x8 g2; simdgroup_float8x8 g3; simdgroup_float8x8 g4; simdgroup_float8x8 g5; simdgroup_float8x8 g6; simdgroup_float8x8 g7; for (uint i = 0; i < n; ++i) { simdgroup_load(g0, fr + 0 * 64, 8, 0, false); simdgroup_load(g1, fr + 1 * 64, 8, 0, false); simdgroup_load(g2, fr + 2 * 64, 8, 0, false); simdgroup_load(g3, fr + 3 * 64, 8, 0, false); simdgroup_load(g4, fr + 4 * 64, 8, 0, false); simdgroup_load(g5, fr + 5 * 64, 8, 0, false); simdgroup_load(g6, fr + 6 * 64, 8, 0, false); simdgroup_load(g7, fr + 7 * 64, 8, 0, false); { uint4 v = ((device const uint4 *) d)[((0 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((1 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((2 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((3 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((4 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((5 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((6 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } { uint4 v = ((device const uint4 *) d)[((7 * 32 + lane) + (i & 7) * 512) & 1023]; facc += as_type<float>(v.x); } facc += g0.thread_elements()[0]; facc += g1.thread_elements()[0]; facc += g2.thread_elements()[0]; facc += g3.thread_elements()[0]; facc += g4.thread_elements()[0]; facc += g5.thread_elements()[0]; facc += g6.thread_elements()[0]; facc += g7.thread_elements()[0]; } MEM_TAIL }
+
+// opcode 17168 (the q3_K chain's '16-bit immediate extract', 33 per k-step, no price yet): ushort rings.
+#define RNG_S8 ushort a0 = ushort(d[t]), a1 = ushort(d[t+1]), a2 = ushort(d[t+2]), a3 = ushort(d[t+3]), a4 = ushort(d[t+4]), a5 = ushort(d[t+5]), a6 = ushort(d[t+6]), a7 = ushort(d[t+7]);
+#define OP_BF16(x, y) (ushort(extract_bits((x), 2, 6)) ^ (y))
+#define OP_SH16(x, y) (ushort((x) >> 3) ^ (y))
+RNG(rng_bf16, RNG_S8, OP_BF16, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_sh16, RNG_S8, OP_SH16, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+
+// ---- store cost by lane stride (2026-11-02 small hours, second form: the first wrote 16 CONSECUTIVE halves per lane, lanes overlapped and the compiler
+// vectorized them - ledger). 16 stores per iteration, store k to its own ROW (32 lanes x stride), slots rotate per iteration, loop-carried value.
+//   tsts2  : 2-byte stores, lane stride 2 B   (64-B rows: 1 line per instruction)      rows 16 x 64 B, 8 slots, region (sg & 1)
+//   tsts16 : 2-byte stores, lane stride 16 B  (512-B rows: 4 lines; the skinny B staging's scalar stores)   rows 16 x 512 B, 2 slots
+//   tsts64 : 2-byte stores, lane stride 64 B  (2-KB rows: 16 lines)                    rows 8 x 2 KB (k & 7), 1 slot
+//   tstv16 : 16-byte stores (float4), lane stride 16 B (512-B rows, contiguous: 4 lines)   rows 16 x 512 B, 2 slots
+//   tstv64 : 16-byte stores, lane stride 64 B (2-KB rows: 16 lines; the skinny A staging)   rows 8 x 2 KB, 1 slot
+#define TSS_HEAD float facc = 0.f; uint lane = tid & 31; half hv = half(d[t] & 7); float4 fv = float4(hv, hv + 1.0h, hv + 2.0h, hv + 3.0h);
+#define TSS(NAME, BODY) MEM_SIG(NAME) { FILL_TG(sm) TSS_HEAD for (uint i = 0; i < n; ++i) { facc += float(hv); hv += 1.0h; fv.x += 1.0f; BODY } o[t] = facc + float(sm[lane]); }
+TSS(tsts2, { threadgroup half * p = sm + (sg & 1) * 4096 + (i & 7) * 512 + lane; p[0 * 32] = hv; p[1 * 32] = hv; p[2 * 32] = hv; p[3 * 32] = hv; p[4 * 32] = hv; p[5 * 32] = hv; p[6 * 32] = hv; p[7 * 32] = hv; p[8 * 32] = hv; p[9 * 32] = hv; p[10 * 32] = hv; p[11 * 32] = hv; p[12 * 32] = hv; p[13 * 32] = hv; p[14 * 32] = hv; p[15 * 32] = hv; })
+TSS(tsts16, { threadgroup half * p = sm + (i & 1) * 4096 + lane * 8; p[0 * 256] = hv; p[1 * 256] = hv; p[2 * 256] = hv; p[3 * 256] = hv; p[4 * 256] = hv; p[5 * 256] = hv; p[6 * 256] = hv; p[7 * 256] = hv; p[8 * 256] = hv; p[9 * 256] = hv; p[10 * 256] = hv; p[11 * 256] = hv; p[12 * 256] = hv; p[13 * 256] = hv; p[14 * 256] = hv; p[15 * 256] = hv; })
+TSS(tsts64, { threadgroup half * p = sm + lane * 32; p[0 * 1024] = hv; p[1 * 1024] = hv; p[2 * 1024] = hv; p[3 * 1024] = hv; p[4 * 1024] = hv; p[5 * 1024] = hv; p[6 * 1024] = hv; p[7 * 1024] = hv;p[0 * 1024 + 1] = hv; p[1 * 1024 + 1] = hv; p[2 * 1024 + 1] = hv; p[3 * 1024 + 1] = hv; p[4 * 1024 + 1] = hv; p[5 * 1024 + 1] = hv; p[6 * 1024 + 1] = hv; p[7 * 1024 + 1] = hv; })
+TSS(tstv16, { threadgroup float4 * p = (threadgroup float4 *) (sm + (i & 1) * 4096) + lane; p[0 * 32] = fv; p[1 * 32] = fv; p[2 * 32] = fv; p[3 * 32] = fv; p[4 * 32] = fv; p[5 * 32] = fv; p[6 * 32] = fv; p[7 * 32] = fv; p[8 * 32] = fv; p[9 * 32] = fv; p[10 * 32] = fv; p[11 * 32] = fv; p[12 * 32] = fv; p[13 * 32] = fv; p[14 * 32] = fv; p[15 * 32] = fv; })
+TSS(tstv64, { threadgroup float4 * p = (threadgroup float4 *) sm + lane * 4; p[0 * 128] = fv; p[1 * 128] = fv; p[2 * 128] = fv; p[3 * 128] = fv; p[4 * 128] = fv; p[5 * 128] = fv; p[6 * 128] = fv; p[7 * 128] = fv;p[0 * 128 + 1] = fv; p[1 * 128 + 1] = fv; p[2 * 128 + 1] = fv; p[3 * 128 + 1] = fv; p[4 * 128 + 1] = fv; p[5 * 128 + 1] = fv; p[6 * 128 + 1] = fv; p[7 * 128 + 1] = fv; })
+
+// ---- do store lines, load lines and the convert unit share one core-wide path? (2026-11-02 small hours). Mixed rings of 8 + 8 per iteration:
+// mixSL = 8 stride-16 2-byte stores (4 lines each) + 8 float tile loads (2 lines each); mixSC = 8 stride-16 stores + 8 int->float converts (rng_cv-style,
+// consumed by fadd); mixLC = 8 float tile loads + 8 converts. Halves: stores alone (tsts16 scaled), loads alone (tldo16 scaled), converts alone (rng_cv
+// scaled). Shared path: time = sum of halves at 4 per port; separate units: max.
+#define MIX_HEAD FILL_TG(sm) float facc = 0.f; uint lane = tid & 31; half hv = half(d[t] & 7); threadgroup float * fr = (threadgroup float *) sm + 2048 + (sg % 6) * 1024; uint u0 = d[t+5], u1 = d[t+6], u2 = d[t+7], u3 = d[t+8], uq = d[t+9] | 1u;
+#define MIX_ST8 { threadgroup half * p = sm + (i & 1) * 2048 + lane * 8; p[0] = hv; p[256] = hv; p[512] = hv; p[768] = hv; p[1024] = hv; p[1280] = hv; p[1536] = hv; p[1792] = hv; }
+#define MIX_LD8 simdgroup_load(g0, fr, 8, 0, false); simdgroup_load(g1, fr + 64, 8, 0, false); simdgroup_load(g2, fr + 128, 8, 0, false); simdgroup_load(g3, fr + 192, 8, 0, false); simdgroup_load(g4, fr + 256, 8, 0, false); simdgroup_load(g5, fr + 320, 8, 0, false); simdgroup_load(g6, fr + 384, 8, 0, false); simdgroup_load(g7, fr + 448, 8, 0, false); \
+    facc += g0.thread_elements()[0] + g1.thread_elements()[0] + g2.thread_elements()[0] + g3.thread_elements()[0] + g4.thread_elements()[0] + g5.thread_elements()[0] + g6.thread_elements()[0] + g7.thread_elements()[0];
+#define MIX_CV8 u0 += uq; u1 += uq; u2 += uq; u3 += uq; facc += float(u0) + float(u1) + float(u2) + float(u3); u0 += uq; u1 += uq; u2 += uq; u3 += uq; facc += float(u0) + float(u1) + float(u2) + float(u3);
+#define MIX(NAME, A, B) MEM_SIG(NAME) { MIX_HEAD simdgroup_float8x8 g0, g1, g2, g3, g4, g5, g6, g7; for (uint i = 0; i < n; ++i) { facc += float(hv); hv += 1.0h; A B } o[t] = facc + float(sm[lane]) + float(u0 ^ u1 ^ u2 ^ u3); }
+MIX(mixSL, MIX_ST8, MIX_LD8) MIX(mixSC, MIX_ST8, MIX_CV8) MIX(mixLC, MIX_LD8, MIX_CV8)
+MIX(mixS8, MIX_ST8, ) MIX(mixL8, MIX_LD8, ) MIX(mixC8, MIX_CV8, )
+
+// which source form compiles to opcode 17168 (the '16-bit immediate extract' of the q3_K chain)? candidate rings (uint accumulators, 128 ops/iteration):
+#define OP_E1(x, y) (((x) >> 16) ^ (y))
+#define OP_E2(x, y) (uint(ushort((x) >> 8)) ^ (y))
+#define OP_E3(x, y) (extract_bits((x), 8, 16) ^ (y))
+#define OP_E4(p, q) (uint(as_type<ushort2>(p)[1]) ^ (q))
+RNG(rng_e1, RNG_U8, OP_E1, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_e2, RNG_U8, OP_E2, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_e3, RNG_U8, OP_E3, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_e4, RNG_U8, OP_E4, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+
+// 17168 takes a 16-bit (half-register) source and yields 32 bits: '17168 imm, 0, $rNl, 32, shift, width'. candidates with a ushort-typed source:
+#define OP_F1(p, q) (extract_bits(uint(ushort(p)), 3, 6) ^ (q))
+#define OP_F2(p, q) (((uint(ushort(p)) >> 2) & 3u) ^ (q))
+#define OP_F3(p, q) (extract_bits(uint(as_type<ushort2>(p)[0]), 3, 6) ^ (q))
+RNG(rng_f1, RNG_U8, OP_F1, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_f2, RNG_U8, OP_F2, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
+RNG(rng_f3, RNG_U8, OP_F3, o[t] = float(a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7);)
