@@ -137,8 +137,53 @@ ceiling and not a forecast of a kernel: (a) the probe is not split-K - it has no
 pick runs the controller's widths, and this is the width-8 round - the half-B lever's +3.3% at width 8 was +1.0..1.6% at
 controller rounds; (d) whether the gain comes from MORE threadgroups or SHORTER chains is not separated: the Oct 30 ladders say
 efficiency follows threadgroups per core and not K (K x16 at 8 per core: 10.7-12.5 k-steps/us/core throughout), which would
-make a 16-row tile (twice the threadgroups, same K order, byte-identical) worth trying before split-K. No knob for rows per
-threadgroup exists; that is a kernel-form experiment.
+~~make a 16-row tile (twice the threadgroups, same K order, byte-identical) worth trying before split-K. No knob for rows per
+threadgroup exists; that is a kernel-form experiment.~~ **WRONG, corrected the same day (section 4b): the 16-row tile was built
+three times in August and was flat each time; the record separates the two.**
+
+## 4b. The byte-identical route for the single-op rows is closed by the record (2026-11-10, owner: "Try byte-identical first")
+
+Section 4 (d) offered a 16-row tile as the byte-identical form to try before split-K. The record already holds that experiment,
+on the q4_0 skinny kernel, three times, and I had not read it when I wrote (d):
+
+| note (date) | form | grid at ffn_down | ffn_down 5120 x 17408 | gate/up 17408 x 5120 |
+|---|---|---|--:|--:|
+| `skinny-nr0-refuted.md` (08-23) | `NR0=16`, one simdgroup per threadgroup, staged B | 320 TG, 320 sg | 431.9 vs 434.3 us (flat) | +4% |
+| `skinny-tpr-bsplit.md` (08-24) | 8 rows per simdgroup (4 threads per row), 4 simdgroups per threadgroup | 160 TG, 640 sg | -0.3% | +7.7% |
+| `skinny-grid-refuted.md` (08-25) | `g16`: 16 rows, one simdgroup, B read direct (2048 B smem) | 320 TG, 320 sg | +0.3% | 0.0% |
+
+The third carried a counter replay: resident simdgroups per core at ffn_down rose 1.79 -> 2.11 and the time did not move.
+With an 8x8 MMA and 8 columns a simdgroup holds at least 8 rows, so twice the simdgroups is all a same-K-order form can reach,
+and every such form re-reads the activations once more per row (B traffic per unit of weight doubles; one B tile load per MMA
+instead of per two). Those kernels are a generation old (block q4_0 rows, f32 B, width 7, before the B split and the SoA
+rows: 434 us where today's tile runs 357), but the structure that closed them is the same in today's tiles, and today's ladder
+leaves less room than they had: at twice the grid the constant-bytes ladder gives 0.91 on q4_0 and 0.96-0.99 on the ud tiles
+BEFORE any doubled B cost. **Not rebuilt. What the ladder of section 4 measures is the split-K shape (s x the threadgroups, each
+walking K/s activations: B traffic per weight byte unchanged), not a row tile; its 13-16% at s = 4 has no byte-identical form.**
+
+What stays unseparated for the model is where the ladder's gain comes from: more threadgroups in the grid, or shorter chains.
+Forecast 4 separates them on today's kernels with no new code.
+
+### Frozen forecast 4 - the row ladder at constant K (frozen 2026-11-10 before the first run)
+
+Probe: the existing kernel at s x the rows and the SAME K (s x the weight bytes, s x the threadgroups, full-length chains, B
+traffic per weight byte unchanged), n = 8. Ratio r(s) = T(s m, K) / (s T(m, K)): time per unit of work against the 5120-row
+grid. Priors: the Oct 30 grid design at K = 5120 (q4_0 SoA 12.5 -> 13.1 -> 14.6 k-steps/us/core at 8 / 16 / 32 threadgroups
+per core = 0.95 / 0.86; q5_K 8 -> 16 per core 0.95), and section 3's in-graph efficiencies (generic tiles 0.65-0.70 of X at 8
+per core, 0.76-0.77 at 27-32).
+
+| row | r(2) | r(4) | ladder of section 4 at s = 2 / 4 (shorter chains too) |
+|---|--:|--:|---|
+| q4_0 SoA 5120 x 17408 | 0.94 | 0.85 | 0.908 / 0.844 |
+| q4_0 SoA 5120 x 6144 | 0.93 | 0.83 | 0.907 / 0.869 |
+| q5_K SoA 5120 x 17408 | 0.95 | 0.85 | 0.957 / 0.837 |
+| iq4_xs SoA 5120 x 17408 | 0.96 | 0.91 | 0.989 / 0.874 |
+| q5_K SoA 5120 x 6144 | 0.94 | 0.85 | 0.915 / 0.858 |
+
+Band +-0.03. Reading: r(s) equal to the ladder's ratio = the gain is the grid's (threadgroups per core at constant B traffic
+per byte) and chain length adds nothing - a split-K form is then worth exactly its grid; r(s) clearly nearer 1 than the ladder
+= the shorter chain is part of it. The null: r(s) >= 0.97 everywhere (the grid does nothing at full-length chains; all of the
+ladder is chain length).
 
 ## 5. Frozen forecast 2 - encode order inside a group (frozen 2026-11-10 before the first run)
 
@@ -246,7 +291,8 @@ Why q4 at width 4 goes the other way was not measured.
 - Per-kernel reachable efficiency by grid size (the correction the ladder asks for): the law's `work` for a generic-tile
   member should be its cost at the group's grid, not at X. Pairs are at -1.5..-3% as it stands.
 - Non-matmul members (GDN kernel, FA) are charged `t - 5 us`; they are single-op groups at width 8, so this is untested.
-- The 16-row tile vs split-K question of section 4 (d).
+- ~~The 16-row tile vs split-K question of section 4 (d).~~ Closed by the August record (section 4b); what is left for the
+  5120-row single-op matmuls is split-K = a numerics decision (owner's).
 
 ## Log
 - 2026-11-10: opened. Law + scores + under-fill table from existing profile pairs; forecast 1 frozen (b6dbdf97e), run the same
