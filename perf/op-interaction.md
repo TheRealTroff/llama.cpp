@@ -153,6 +153,43 @@ Probe: `LLAMA_QWEN35_CHAIN_FIRST` (branch only, default 0; bit 0 = the two 48-ro
 bit 1 = k and v before q; `ggml_build_forward_expand` calls in `src/models/qwen35.cpp`, node order only - same ops, same
 kernels, sha must hold). Measured as group walls (mode 2) on this branch's build, control and probe interleaved.
 
+### Result on q4, width 8 (2026-11-10; `opi-{ctl,ord}{1,2}-q4-d7-*`, this branch's build, control and probe interleaved)
+
+| group (q4, width 8) | calls/rd | ctl #1 | ord #1 | ctl #2 | ord #2 | d us | d ms/rd | the law |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| GDN input block `in_proj, 48, 48` | 48 | 203.5 | 190.1 | 202.0 | 189.9 | **-12.8** | -0.61 | 189 |
+| attention block `q, k, v` | 16 | 266.1 | 253.9 | 264.8 | 254.9 | **-11.0** | -0.18 | 253 |
+| `L2 | L2 | 6144-row` (untouched) | 48 | 124.0 | 123.7 | 124.1 | 124.4 | 0.0 | 0.00 | |
+| out 6144x5120 (untouched, single) | 64 | 138.3 | 136.8 | 137.4 | 137.0 | -1.0 | -0.06 | |
+| gate+up pair (untouched) | 64 | 557.7 | 552.0 | 554.7 | 551.4 | -4.5 | -0.29 | |
+
+**Late start confirmed.** The scheduler starts a group's dispatches in encode order: a small chain encoded after a big member
+starts when the big member's queue has drained. Encoded first, both groups land on the law's number (190 vs 189, 254 vs 253) -
+the law's two width-8 misses were this, and the law needs no chain term when the chains go first. Byte-identical: sha
+`86213d038a29` on every run of both arms (10 runs: anchors, mode 1, mode 2), acceptance unchanged. The two
+blocks return 0.79 ms of the q4 width-8 round (0.65%); the untouched big stream groups moved -4.5 us between arms, which is
+the run-to-run drift of those groups (ctl #1 was the first run of the series), so the round-level t/s (31.36 / 31.84 control,
+32.03 / 32.06 reordered) is consistent in sign and not the measurement - the group walls are.
+
+Rule for the graph: **inside a group, encode the latency chains (small grids) before the throughput members.**
+
+## 5b. Frozen forecast 3 - the same reorder at width 4 (frozen 2026-11-10 before the first run)
+
+The Oct 26 width-4 profiles show the same two groups further above the law than at width 8: q4 GDN input block 162.6 us against
+`in_proj` alone 134 (47.5 per round), q4 attention block 215.2 against 160 + ~24 of k/v work (16.2 per round); ud GDN input
+block 178.1 / 206.3 / 172.5 against 146 / 177 / 141 alone (29 + 11 + 6 per round). If that excess is the same late start:
+
+| width 4 | now | forecast with chains first | per round |
+|---|--:|--:|--:|
+| q4 GDN input block | 162.6 | 136-142 | -1.0..-1.3 ms |
+| q4 attention block | 215.2 | 184-195 | -0.3..-0.5 ms |
+| ud GDN input block (q4_K) | 178.1 | 149-155 | -0.7..-0.85 ms |
+| q4 round (group walls 90.3 ms) | | | -1.3..-1.8 ms (1.4-2.0%) |
+| ud round (group walls 104.1 ms) | | | -1.0..-1.6 ms (1.0-1.5%) |
+
+What would make it less: width 4 is the byte-bound regime, and part of the excess may be the DRAM queue rather than the start
+position; then the blocks move by less than half of the forecast.
+
 ## 6. Open
 
 - Width 4 (byte-bound): rates for the mv kernels, then the same score.
