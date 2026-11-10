@@ -308,7 +308,22 @@ and at width 8 the law's two misses were that. By line, bit 0 alone:
 - q4: width 8 -12.8 us per block (-0.6 ms/round), width 4 +5.8 us (+0.3 ms/round, -0.2% t/s). Mixed: not for q4 as a plain
   switch (a width gate in the builder, n >= 6, would take the width-8 half).
 Before adoption: interleaved pairs on the ud pick's controller config, the mint, and the replay gate (a speed change can fork
-controller arms). Bit 1 (k, v before q) is q4-width-8 only (-11 us x 16) and re-partitions the attention small ops: left out.
+controller arms).
+
+**Controller config, ud (2026-11-10 midday; owner: "Agreed"; `fuse-quick/cfud-nov10-*`, this branch's build at edc2330fa).** One
+pick trace recorded under the control (365 picks, 1200 tokens, `LLAMA_SPEC_EV_TRACE`), then eight replays on the same tokens,
+order ctl ord ord ctl ctl ord ord ctl:
+
+| | t/s (four runs) | mean | sha | replay |
+|---|---|--:|---|---|
+| control | 31.269, 31.458, 31.568, 31.576 | 31.468 | `dd4dce15de3b` x4 (= the record) | 365 picks, 0 desync x4 |
+| `LLAMA_QWEN35_CHAIN_FIRST=1` | 31.630, 31.498, 31.917, 31.811 | 31.714 | `dd4dce15de3b` x4 | 365 picks, 0 desync x4 |
+
++0.78% on identical tokens and picks, the reorder ahead in each of the four adjacent pairs (+1.15, +0.13, +1.11, +0.74%);
+prompt eval 130.0-130.4 t/s in every run. Free-running canonical arms (`run-prod-pick.sh`, benchprompt, order ctl ord ord ctl):
+f16 600 31.78 / 32.00 -> 32.33 / 32.21 (+1.2%, `86b6e9b02cf0` x4), Turbo4 600 30.27 / 30.17 -> 30.49 / 30.58 (+1.0%,
+`abc0c5af7300` x4), Turbo4 300 32.56 / 32.55 -> 32.98 / 32.91 (+1.2%, `d180ae89f168` x4): every sha is the mint record's.
+**In the ud manifest as a pick (BI class, `perf/pick.sh`); mint and replay gate: see the README's prod-pick block.** Bit 1 (k, v before q) is q4-width-8 only (-11 us x 16) and re-partitions the attention small ops: left out.
 Why q4 at width 4 goes the other way was not measured.
 
 ## 6. Open
