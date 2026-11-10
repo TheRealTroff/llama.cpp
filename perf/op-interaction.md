@@ -205,8 +205,9 @@ round each) between -22.9 and +11.6 us, net +0.01 ms. Anchors 29.51 / 29.49 t/s,
 | ud GDN input block q4_K (29.3/rd) | 173.0 | 142.9 | 149-155 | direction right, larger than forecast (-30.1) |
 | ud GDN input block q5_K / iq4_xs (12.1 / 6.1) | 199.7 / 165.8 | 172.1 / 135.8 | - | -27.7 / -30.0 |
 | ud attention block, eleven variants | | | - | -6..-17 us each, one +0.4 |
-| q4 round | 33.57 / 33.51 t/s | 33.47 / 33.54 t/s | -1.4..-2.0% | **refuted** (no change) |
-| ud round | 32.01 t/s, mode-2 round 102.4 ms | 31.58 t/s, 104.9 ms | -1.0..-1.5% | blocks -1.6 ms/round as forecast, **the round did not follow** (one pair) |
+| q4 round | 33.57 / 33.54 t/s | 33.51 / 33.47 t/s | -1.4..-2.0% | **refuted** (-0.2% t/s, the blocks' +0.3 ms) |
+| ud round, bits 0+1 (one pair) | 31.58 t/s, mode-2 round 104.9 ms | 32.01 t/s, 102.4 ms | -1.0..-1.5% | **held** (+1.4% t/s; blocks -1.6 ms/round) |
+| ud round, bit 0 only (two pairs, `opi-b0*`) | 31.58 / 31.58 t/s, 105.3 / 104.3 ms | 31.94 / 31.72 t/s, 102.8 / 102.6 ms | - | +1.1 / +0.4% t/s; GDN blocks -28.6 / -29.1 / -29.7 us (q4_K / q5_K / iq4_xs) |
 
 Shas `86213d038a29` (q4) and `ce826d8a3cbd` (ud) on every run. Reading:
 - The late start is not a property of the group; it depends on the line and the width. Four cells, one reorder: q4 width 8
@@ -219,15 +220,25 @@ Shas `86213d038a29` (q4) and `ce826d8a3cbd` (ud) on every run. Reading:
   attention block (`RMS_NORM | RMS_NORM | SET_ROWS` 68 -> 87 us, `ROPE | ROPE` 12 -> 20 us, 18-19 per round). At width 8 on q4
   the run's group-wall sum still came out -0.7 ms/round (pairs -1.4 and -0.05); at width 4 it is +2.1 on q4. Mode 2 charges
   every extra group an encoder start/end, so these are upper readings of the side effect, not its wall.
-- The ud width-4 round contradicts its own blocks (blocks -1.6 ms/round, anchor -1.3% t/s). One pair; a 1-2% t/s offset
-  between runs is machine state until a second pair says otherwise. Not resolved.
+- ~~The ud width-4 round contradicts its own blocks (blocks -1.6 ms/round, anchor -1.3% t/s).~~ WRONG, corrected the same day:
+  the arms were read in the wrong order off a glob-ordered `grep` of the harness logs (this shell does not sort that glob).
+  By tag, from the result JSONs: ud width 4 control 31.581 / 31.584 / 31.582 t/s, reordered 32.011 (bits 0+1) / 31.944 / 31.717
+  (bit 0) - the round follows the blocks on all three pairs. Read an arm by its TAG and its `extra:` header line, never by
+  its position in a multi-file grep.
+- The anchors by cell (t/s, control -> reordered): q4 width 8 31.36 / 31.84 -> 32.03 / 32.06; ud width 8 29.51 -> 29.49;
+  q4 width 4 33.57 / 33.54 -> 33.51 / 33.47; ud width 4 31.58 x3 -> 32.01 / 31.94 / 31.72. Every cell's sign is the sign of its
+  blocks. Prefill: 129.9 / 130.0 / 129.8 -> 129.8 / 129.8 / 129.6 prompt t/s on ud (the `CONCAT` group standing alone), -0.1%.
 
-**Status of the probe: branch only, default 0, NOT proposed.** What it established: dispatches of a group start in encode
-order, and at width 8 the law's two misses were that. What a lever needs before it is one: (a) the reorder done where it cannot
-change the partition - in the backend's group encode (hold a group's nodes, encode the small-grid matmuls first) instead of
-the graph builder; (b) bit 0 (the GDN block) alone, since bit 1's side effects sit in the attention small ops and its gain is
-q4-width-8 only; (c) interleaved pairs on the pick's controller config, where the ud width-4 gain (-30 us x 47 blocks = 1.4 ms
-of a ~100 ms round) would have to show in t/s.
+**Status of the probe: branch only, default 0. `LLAMA_QWEN35_CHAIN_FIRST=1` (the GDN block only) is a candidate for the ud
+line, byte-identical; not in the manifest - owner's call.** What it established: dispatches of a group start in encode order,
+and at width 8 the law's two misses were that. By line, bit 0 alone:
+- ud: width 4 -29 us per GDN input block = -1.4 ms of a ~98 ms round, +0.4..+1.4% t/s on three pairs; width 8 -0.25 ms/round,
+  t/s level. Positive or level at both ends of the controller's widths {3,7}.
+- q4: width 8 -12.8 us per block (-0.6 ms/round), width 4 +5.8 us (+0.3 ms/round, -0.2% t/s). Mixed: not for q4 as a plain
+  switch (a width gate in the builder, n >= 6, would take the width-8 half).
+Before adoption: interleaved pairs on the ud pick's controller config, the mint, and the replay gate (a speed change can fork
+controller arms). Bit 1 (k, v before q) is q4-width-8 only (-11 us x 16) and re-partitions the attention small ops: left out.
+Why q4 at width 4 goes the other way was not measured.
 
 ## 6. Open
 
@@ -241,5 +252,6 @@ of a ~100 ms round) would have to show in t/s.
 - 2026-11-10: opened. Law + scores + under-fill table from existing profile pairs; forecast 1 frozen (b6dbdf97e), run the same
   day: 6 of 13 inside the band, all misses optimistic, null refuted, ceiling ~3.8-3.9% of the width-8 round on both lines.
   Forecast 2 (encode order, 1356f97ff): late start confirmed at width 8 (q4 -12.8 / -11.0 us on the law's numbers, ud -5 as
-  forecast). Forecast 3 (width 4, 4619b0fa2): refuted on q4 (+5.8 us), ud blocks -30 us but the round did not follow; the
-  builder reorder changes the partition after the block. Probe not proposed; the lever needs a backend-side reorder.
+  forecast). Forecast 3 (width 4, 4619b0fa2): refuted on q4 (+5.8 us, -0.2% t/s), held on ud (blocks -29 us,
+  +0.4..+1.4% t/s on three pairs, sha unchanged). A reading written in between (the ud round "did not follow") came from arm
+  order in a glob-ordered grep; struck above. `LLAMA_QWEN35_CHAIN_FIRST=1` = byte-identical candidate for ud, owner's call.
