@@ -20150,6 +20150,212 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_f32(
     }
 }
 
+// Split-K forms of the q4_0 SoA skinny tile (GGML_MM_SKINNY_KS=<slices>, GGML_MM_SKINNY_KS_MODE=1|2; perf/splitk-single-op.md,
+// 2026-11-10). The tile, its staging and its K order inside a slice are the base kernel's; a slice walks K range
+// [ks*ne00/KS, (ks+1)*ne00/KS) and the KS partial tiles are summed in slice order - a different summation order from the
+// unsplit tile, NOT byte-identical.
+//   mode 1: the threadgroup holds KS pairs of simdgroups (64*KS threads, KS x 5 KB), one pair per slice, partials summed in
+//           threadgroup memory (the exp/kv-splitk form on the SoA rows)
+//   mode 2: the slice is a grid coordinate (tgpig.y = tile*KS + slice, the base threadgroup), partials go to the scratch after
+//           dst and kernel_mul_mm_splitk_combine sums them behind a barrier
+constant short FC_mul_mm_sk_ks  [[function_constant(FC_MUL_MM + 17)]];
+constant short FC_mul_mm_sk_ksm [[function_constant(FC_MUL_MM + 18)]];
+
+kernel void kernel_mul_mm_skinny_q4_0_soa_ks_f32(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+
+    constexpr int NR0 = 32;
+    constexpr int NR1 = 8;
+    constexpr int NK  = 64;
+    constexpr int SM  = 4096 + 1024;
+
+    const short KS   = FC_mul_mm_sk_ks;
+    const bool  intg = FC_mul_mm_sk_ksm == 1;
+
+    const short ks  = intg ? (short)(tiitg/64) : (short)(tgpig.y % (uint) KS);   // this thread's K slice
+    const short tl  = intg ? (short)(tiitg%64) : (short) tiitg;                  // thread index inside the slice's 64 threads
+    const short sgl = intg ? (short)(sgitg%2)  : (short) sgitg;                  // simdgroup inside the slice's pair
+
+    threadgroup char * sm = shmem + (intg ? ks*SM : 0);
+    threadgroup half * sa = (threadgroup half *)(sm);
+    threadgroup half * sb = (threadgroup half *)(sm + 4096);
+
+    const int r0 = (intg ? (int) tgpig.y : (int)(tgpig.y / (uint) KS))*NR0;
+    const int r1 = tgpig.x*NR1;
+
+    const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
+    const short nr1 = (args.ne1 - r1 < NR1) ? (args.ne1 - r1) : NR1;
+
+    const short ar  = tl/2;
+    const short il0 = tl%2;
+    const short lr0 = ar < nr0 ? ar : nr0 - 1;
+
+    // 2D SoA weights: [half scale x nblk][uint pack8 x 4*nblk].
+    const int nblk = args.ne00/32;
+    const int nk   = args.ne00/KS;   // slice length, a multiple of NK (host)
+    const int k0   = ks*nk;
+
+    device const char * row0 = src0 + args.nb01*(r0 + lr0);
+
+    uint ib = il0 + k0/32;
+    device const uint * packs = (device const uint *)(row0 + 2*nblk);
+
+    const short BPC = FC_mul_mm_sk_bsp ? 8 : 4;
+    const short BVL = NK/BPC;
+
+    const short bcol = (short)(tl/BPC) < nr1 ? (short)(tl/BPC) : nr1 - 1;
+    const short bsx  = tl%BPC;
+
+    device const float * y = (device const float *)(src1
+        + args.nb11*(r1 + bcol)
+        + args.nb10*(k0 + BVL*bsx));
+
+    simdgroup_half8x8 ma[2];
+    simdgroup_half8x8 mb;
+
+    simdgroup_float8x8 mc[2];
+    mc[0] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    mc[1] = make_filled_simdgroup_matrix<float, 8>(0.f);
+
+    half dh = *(device const half *)(row0 + 2*ib);
+    uint q0 = packs[4*ib + 0];
+    uint q1 = packs[4*ib + 1];
+    uint q2 = packs[4*ib + 2];
+    uint q3 = packs[4*ib + 3];
+    ib += NK/32;
+
+    for (int loop_k = 0; loop_k < nk; loop_k += NK) {
+        half4x4 ta0;
+        half4x4 ta1;
+        const uint4 shifts = uint4(0, 4, 8, 12);
+        ta0[0] = (half4((uint4(q0)       >> shifts) & 0x0Fu) - 8.h)*dh;
+        ta0[1] = (half4((uint4(q0 >> 16) >> shifts) & 0x0Fu) - 8.h)*dh;
+        ta0[2] = (half4((uint4(q1)       >> shifts) & 0x0Fu) - 8.h)*dh;
+        ta0[3] = (half4((uint4(q1 >> 16) >> shifts) & 0x0Fu) - 8.h)*dh;
+        ta1[0] = (half4((uint4(q2)       >> shifts) & 0x0Fu) - 8.h)*dh;
+        ta1[1] = (half4((uint4(q2 >> 16) >> shifts) & 0x0Fu) - 8.h)*dh;
+        ta1[2] = (half4((uint4(q3)       >> shifts) & 0x0Fu) - 8.h)*dh;
+        ta1[3] = (half4((uint4(q3 >> 16) >> shifts) & 0x0Fu) - 8.h)*dh;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        threadgroup half4 * pa = (threadgroup half4 *)(sa + ar*NK + 32*il0);
+        pa[0] = ta0[0];
+        pa[1] = ta0[1];
+        pa[2] = ta0[2];
+        pa[3] = ta0[3];
+        pa[4] = ta1[0];
+        pa[5] = ta1[1];
+        pa[6] = ta1[2];
+        pa[7] = ta1[3];
+
+        if (FC_mul_mm_sk_bsp == 2) {
+            device const float4 * y4 = (device const float4 *) y;
+            const float4 v0 = y4[0];
+            const float4 v1 = y4[1];
+            threadgroup half * sbp = sb + (8*bsx)*NR1 + tl/8;
+            sbp[0*NR1] = (half) v0.x; sbp[1*NR1] = (half) v0.y; sbp[2*NR1] = (half) v0.z; sbp[3*NR1] = (half) v0.w;
+            sbp[4*NR1] = (half) v1.x; sbp[5*NR1] = (half) v1.y; sbp[6*NR1] = (half) v1.z; sbp[7*NR1] = (half) v1.w;
+        } else if (FC_mul_mm_sk_bsp == 1) {
+            FOR_UNROLL (short j = 0; j < 8; ++j) {
+                sb[(8*bsx + j)*NR1 + tl/8] = (half) y[j];
+            }
+        } else if (tl < 4*NR1) {
+            FOR_UNROLL (short j = 0; j < 16; ++j) {
+                sb[(16*bsx + j)*NR1 + tl/4] = (half) y[j];
+            }
+        }
+
+        y += NK;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (loop_k + NK < nk) {
+            dh = *(device const half *)(row0 + 2*ib);
+            q0 = packs[4*ib + 0];
+            q1 = packs[4*ib + 1];
+            q2 = packs[4*ib + 2];
+            q3 = packs[4*ib + 3];
+            ib += NK/32;
+        }
+
+        threadgroup const half * lsma = sa + 16*sgl*NK;
+        threadgroup const half * lsmb = sb;
+
+        FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
+            simdgroup_barrier(mem_flags::mem_none);
+
+            simdgroup_load(ma[0], lsma + 8*ik,        NK,  0, false);
+            simdgroup_load(ma[1], lsma + 8*NK + 8*ik, NK,  0, false);
+            simdgroup_load(mb,    lsmb + 8*ik*NR1,    NR1, 0, false);
+
+            simdgroup_barrier(mem_flags::mem_none);
+
+            simdgroup_multiply_accumulate(mc[0], ma[0], mb, mc[0]);
+            simdgroup_multiply_accumulate(mc[1], ma[1], mb, mc[1]);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // the slice's partial tile, 32 x 8 floats at the head of its own staging region
+    threadgroup float * temp = (threadgroup float *) sm;
+
+    simdgroup_store(mc[0], temp + (16*sgl + 0)*NR1, NR1, 0, false);
+    simdgroup_store(mc[1], temp + (16*sgl + 8)*NR1, NR1, 0, false);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (intg) {
+        // slice 0's 64 threads write the tile: thread = (column, four rows), partials summed in slice order
+        if (ks == 0) {
+            const short j  = tl%8;
+            const short i0 = (tl/8)*4;
+            if (j < nr1) {
+                device float * D = (device float *) dst + r0 + (r1 + j)*args.ne0;
+                for (short i = i0; i < i0 + 4 && i < nr0; ++i) {
+                    float acc = temp[i*NR1 + j];
+                    for (short s = 1; s < KS; ++s) {
+                        acc += ((threadgroup float *)(shmem + s*SM))[i*NR1 + j];
+                    }
+                    D[i] = acc;
+                }
+            }
+        }
+    } else if (sgl == 0) {
+        for (short j = tl; j < nr1; j += 32) {
+            device float * D = (device float *) dst + (int) ks*args.ne1*args.ne0 + r0 + (r1 + j)*args.ne0;
+
+            for (short i = 0; i < nr0; ++i) {
+                D[i] = temp[i*NR1 + j];
+            }
+        }
+    }
+}
+
+// mode 2's second pass: dst = part[0] + part[1] + ... in slice order, one float4 per thread
+kernel void kernel_mul_mm_splitk_combine(
+        constant ggml_metal_kargs_cvt_cont & args,
+        device  const float4 * part,
+        device        float4 * dst,
+        uint tpig[[thread_position_in_grid]]) {
+    const int64_t n4 = args.n/4;
+    if ((int64_t) tpig < n4) {
+        float4 acc = part[tpig];
+        for (short s = 1; s < FC_mul_mm_sk_ks; ++s) {
+            acc += part[s*n4 + tpig];
+        }
+        dst[tpig] = acc;
+    }
+}
+
 // 16-column variant of the SoA skinny kernel for verify batches of 9..16 columns (>= 3 slots,
 // or 2 slots at depth >= 4): one weight stream feeds two 8-column B tiles, so the pass costs the
 // 8-column kernel's weight traffic plus 2x the MMA work instead of two full column tiles.

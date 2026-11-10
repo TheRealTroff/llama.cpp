@@ -872,6 +872,56 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny_so
     return res;
 }
 
+// Split-K forms of the q4_0 SoA skinny tile (GGML_MM_SKINNY_KS, perf/splitk-single-op.md): mode 1 = KS pairs of simdgroups in
+// one threadgroup, mode 2 = the slice is a grid coordinate and kernel_mul_mm_splitk_combine sums the partials
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny_soa_ks(ggml_metal_library_t lib, const ggml_tensor * op, int ks, int mode) {
+    char base[256];
+    char name[256];
+
+    static const int env_bsplit = getenv("GGML_MM_SKINNY_BSPLIT") ? atoi(getenv("GGML_MM_SKINNY_BSPLIT")) : 0;
+
+    snprintf(base, 256, "kernel_mul_mm_skinny_q4_0_soa_ks_%s", ggml_type_name(op->src[1]->type));
+    snprintf(name, 256, "%s_bsp=%d_ks=%d_ksm=%d", base, env_bsplit, ks, mode);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, (int16_t) env_bsplit, FC_MUL_MM + 8);
+        ggml_metal_cv_set_int16(cv, (int16_t) ks,         FC_MUL_MM + 17);
+        ggml_metal_cv_set_int16(cv, (int16_t) mode,       FC_MUL_MM + 18);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = 32;
+    res.nr1  = 8;
+    res.nsg  = mode == 1 ? 2*ks : 2;
+    res.smem = (4096 + 1024)*(mode == 1 ? ks : 1);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_splitk_combine(ggml_metal_library_t lib, int ks) {
+    const char * base = "kernel_mul_mm_splitk_combine";
+    char name[256];
+
+    snprintf(name, 256, "%s_ks=%d", base, ks);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, (int16_t) ks, FC_MUL_MM + 17);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny_soa_n16(ggml_metal_library_t lib, const ggml_tensor * op) {
     char base[256];
     char name[256];

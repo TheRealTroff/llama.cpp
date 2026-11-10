@@ -47,6 +47,7 @@ int  ggml_metal_op_prof_n_split      (ggml_metal_op_t ctx);
 
 // scratch for src1 converted to f16 for the small-batch mul_mv_ext kernels
 size_t ggml_metal_op_mul_mat_extra_src1f16(const struct ggml_tensor * op);
+size_t ggml_metal_op_mul_mat_extra_splitk(const struct ggml_tensor * op);
 
 // f16 twin of a decode-width norm-chain / gated-norm / swiglu output (GGML_FUSE_SMALL bit 1),
 // written by its producer right after it, read by the width 2-8 mul_mv instead of casting

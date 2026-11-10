@@ -10472,6 +10472,35 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 256, 4, 4096, {1, 1}, {2, 1}));
     }
 
+    // GGML_TEST_MM_EVAL_SHAPES="type_a:m:n:k;..." adds mul_mat EVAL cases at arbitrary shapes (perf/splitk-single-op.md,
+    // 2026-11-10: a route gated on the real row count and K has no case in the fixed list). Same grammar as the perf hook.
+    if (const char * shapes = getenv("GGML_TEST_MM_EVAL_SHAPES")) {
+        std::string spec(shapes);
+        size_t pos = 0;
+        while (pos < spec.size()) {
+            size_t end = spec.find(';', pos);
+            if (end == std::string::npos) end = spec.size();
+            std::string item = spec.substr(pos, end - pos);
+            pos = end + 1;
+            if (item.empty()) continue;
+            char tname[64]; long long m = 0, n = 0, k = 0;
+            if (sscanf(item.c_str(), "%63[^:]:%lld:%lld:%lld", tname, &m, &n, &k) != 4) {
+                fprintf(stderr, "GGML_TEST_MM_EVAL_SHAPES: cannot parse '%s'\n", item.c_str());
+                continue;
+            }
+            ggml_type ta = GGML_TYPE_COUNT;
+            for (int t = 0; t < GGML_TYPE_COUNT; t++) {
+                const char * nm = ggml_type_name((ggml_type) t);
+                if (nm && strcmp(nm, tname) == 0) { ta = (ggml_type) t; break; }
+            }
+            if (ta == GGML_TYPE_COUNT) {
+                fprintf(stderr, "GGML_TEST_MM_EVAL_SHAPES: unknown type '%s'\n", tname);
+                continue;
+            }
+            test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+        }
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
