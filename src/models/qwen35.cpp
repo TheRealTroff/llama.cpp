@@ -1,6 +1,12 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
 
+// exp/op-interaction: encode-order probe, see the two uses below
+static int qwen35_chain_first() {
+    static const int v = getenv("LLAMA_QWEN35_CHAIN_FIRST") ? atoi(getenv("LLAMA_QWEN35_CHAIN_FIRST")) : 0;
+    return v;
+}
+
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
@@ -316,6 +322,13 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s);
     cb(Vcur, "Vcur", il);
 
+    // exp/op-interaction (perf/op-interaction.md): LLAMA_QWEN35_CHAIN_FIRST bit 1 puts the two small k/v projections in the
+    // graph before the big q projection (node order only: same ops, same kernels, same group). Default 0 = upstream order.
+    if (qwen35_chain_first() & 2) {
+        ggml_build_forward_expand(gf, Kcur);
+        ggml_build_forward_expand(gf, Vcur);
+    }
+
     // Apply K normalization
     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
     Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
@@ -391,6 +404,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     ggml_tensor * z         = qkvz.second;
 
     ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
+    ggml_tensor * beta_mm = beta;
     beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
     cb(beta, "beta", il);
 
@@ -398,6 +412,12 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     cb(beta, "beta_sigmoid", il);
 
     ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
+    // exp/op-interaction: LLAMA_QWEN35_CHAIN_FIRST bit 0 puts the two 48-row projections in the graph before the big input
+    // projection (they are encoded after it by default); node order only
+    if (qwen35_chain_first() & 1) {
+        ggml_build_forward_expand(gf, beta_mm);
+        ggml_build_forward_expand(gf, alpha);
+    }
     alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
     cb(alpha, "alpha", il);
 
