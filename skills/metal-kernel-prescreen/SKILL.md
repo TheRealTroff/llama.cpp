@@ -385,6 +385,25 @@ This is a measured register-allocation boundary, not a speed result. Keep two ba
 first performance candidate; do not benchmark the four-bank shape unless its live state is
 reduced and the probe returns to zero.
 
+## A tile's rows per threadgroup is not a lever on a small matmul: check T - work before sizing a grid (2026-11-10, `perf/op-interaction.md` section 4c)
+
+A row that reads low against its kernel's ceiling (a 5120-row skinny matmul at 0.60-0.78 of X, 1.5-1.8 simdgroups in flight per
+core) looks short of threadgroups. It is not. Its time is work at about the ceiling rate plus a fixed part per dispatch that
+follows the chain length K (q4 `ffn_down` at width 8: 349 us = 273 of work + 76; ud q5_K: 512 = 332 + 180), and the ratio is
+1 / (1 + fixed / work). Before proposing a tile shape for such a row:
+
+- Compute `T - work` (`work = K*m / (1024*20*X)` us, X from the nine-kernel table in `kernel-perf-model.md`). If the gap is the
+  fixed part, no shape with the same K order recovers it.
+- A ladder that grows the grid by adding rows (`run-shape-ladder.sh` with s x the rows) measures the fixed part being diluted,
+  not what a finer grid of the same rows would do. The probe that separates them is the re-cut: the same rows and the same K in
+  twice the threadgroups. It has been built four times - `NR0=16`, 8 rows per simdgroup, `g16` (August, q4_0), and
+  `GGML_MM_SKINNY_R16` on `exp/skinny-r16` (2026-11-10, the q4_0 SoA tile and the ud generic tile) - and was flat or slower every
+  time (today: q4_0 1.07-1.13, ud 1.005-1.07), byte-identical. Do not build a fifth.
+- What does touch the fixed part: a shorter chain (split-K: the summation order changes, a numerics decision), a second op in the
+  same concurrency group (it pays only its saturated work), or one dispatch fewer (fusion).
+- Freeze the forecast as two readings that disagree on the probe (here "work per core" 1.00 vs "threadgroups per core" 0.91) and
+  name the rows that separate them before the first run; a single number cannot be refuted by the direction of its miss.
+
 ## Latency-chain scans: rows per simdgroup, and what the residue is (2026-09-06)
 
 The GDN prefill scan (`perf/gdn-prefill-scan.md` in the fork) is the worked case for a kernel

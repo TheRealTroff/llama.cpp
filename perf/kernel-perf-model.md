@@ -1,4 +1,4 @@
-# A kernel performance model for the M4 Pro fleet (opened 2026-10-29 as a stub - owner: "we should build a model that can predict with at least some accuracy how a kernel will perform"; BUILT 2026-10-30..11-02, per-kernel layer; OPEN: op interaction)
+# A kernel performance model for the M4 Pro fleet (opened 2026-10-29 as a stub - owner: "we should build a model that can predict with at least some accuracy how a kernel will perform"; BUILT 2026-10-30..11-02, per-kernel layer; op interaction: `op-interaction.md`, 2026-11-10)
 
 **State, 2026-11-10 (read this first; the sections below are the dated record, oldest first, and several of their readings are
 superseded further down - the Log at the end is newest first).**
@@ -17,10 +17,21 @@ superseded further down - the Log at the end is newest first).**
   (MMA coupling too large x dequant body too cheap) - do not quote those.
 - **What it delivered:** `GGML_MM_SKINNY_HALFB=1` + the hazard-interval fix, adopted 2026-10-31 (ud +1.0..1.6% at controller
   rounds). The model priced the kernel; the in-graph outcome was set by concurrency grouping.
-- **Open, in order:** (1) **op interaction** - groups, hazards, barriers -> the group wall; nothing built as a model, tools =
-  `census-groups.py` bounds (`census-groups.md`); START HERE for new work. (2) the skinny dequant body at the ceiling (the last
-  12-14%, iq4_xs / q6_K), next step = the skeleton deletion ladder; (3) one stream per port; (4) sg -> port placement and the
-  small-grid under-fill; (5) families never simulated: prefill FA, GDN, small ops.
+- **Op interaction, 2026-11-10 (`perf/op-interaction.md`, merged):** a concurrency group's wall from per-op times - the max of
+  the longest member alone and t_dom + the other members' saturated work - within 3-4% per group at width 8, nothing fitted;
+  encode order inside a group is start order (`LLAMA_QWEN35_CHAIN_FIRST=1`, picked on ud). Width 4 is not covered.
+- **NOT A LEVER - "the small matmuls are under-filled, give them more threadgroups" (`op-interaction.md` section 4c, read it
+  before proposing a tile shape for a row that reads low against its ceiling).** A matmul's time is work at about the ceiling
+  rate plus a fixed part per dispatch that follows the chain length K; "0.75 of X" is 1 / (1 + fixed / work), not a rate. Every
+  ladder below that shows efficiency rising with "threadgroups per core" grew the grid by adding rows: read that axis as WORK
+  per core. Re-cutting the same rows into more threadgroups or simdgroups was flat or slower in August (three builds, q4_0) and
+  on today's kernels on both lines (2026-11-10, `exp/skinny-r16`: 1.13 q4_0, 1.006 q5_K). What touches the fixed part: shorter
+  chains (split-K, a numerics change), another op in the same group, fewer dispatches.
+- **Open, in order:** (1) ~~op interaction - nothing built as a model; START HERE for new work~~ width 4 in the group law and
+  per-kernel efficiency by grid (`op-interaction.md` section 6). (2) the skinny dequant body at the ceiling (the last
+  12-14%, iq4_xs / q6_K), next step = the skeleton deletion ladder; (3) one stream per port; (4) sg -> port placement, and what the fixed part of a
+  dispatch physically is (about half to one threadgroup run, follows K; it was listed here as "the small-grid under-fill", a
+  name that suggested a fix that does not exist); (5) families never simulated: prefill FA, GDN, small ops.
 - **Not on prod:** the runtime-compile probe hook `GGML_METAL_PROBE` / `GGML_METAL_PROBE_RES` / `GGML_METAL_FORM` (the FA deletion
   arms, the stream-resident arm, q4_0 skinny FORM 2 / 3). Owner 2026-11-10: merge the docs, tools and skill ledger, not the hook.
   It stays at `exp/fa-decode-model` eb8495914 (`ggml-metal-device.m` + `ggml-metal.metal`); wherever a section below says a form
@@ -58,6 +69,10 @@ that they may already be the best work in this area, and the ceiling probes agre
 - Register count alone: 80 -> 78 registers, +40% time (`m4-width5-crossover`); 54 -> 55 cost 0.4%, 54 -> 59 cost 3.8%.
 - Apple's issue weights as a cost table (`issue-probes-state`: refuted 2026-10-26).
 - Encoding-size families as opcode identities (prescreen step 4).
+- Threadgroups per core, or resident simdgroups per core, as a lever on a small matmul (2026-11-10, `op-interaction.md` section
+  4c): they track time only because every ladder moved them by adding work. Same rows in twice the threadgroups: flat or
+  slower, nine measurements across August and November, both lines; the August replay raised the counter 1.79 -> 2.11 with the
+  time unmoved.
 
 ## Dataset (exists)
 
@@ -319,6 +334,10 @@ What the design answered:
   ns): **t_step at a given R depends on how that R came about** - fewer threadgroups queued vs less threadgroup-memory room
   differ by up to 9% at equal R (grid n=14-16: implied 189-206 vs law 174-192; pad: within 3%). R is the right first
   variable and not the whole story.
+- **CORRECTED 2026-11-10 (`op-interaction.md` section 4c): the x axis of this design is work per core.** M = 640 x n rows, so
+  every point with more threadgroups has more work. The us/run row is T = ~40 us + 9.7 us x n from 9 per core up (9.7 = the
+  ceiling rate): a fixed part per dispatch plus rows at full speed. "Runs at 70-90% of the ceiling" and "where 10-30% of a
+  small-grid kernel's time lives" below are that fixed part as a share, not capacity a finer grid could use.
 - **The counter's meaning is now the open question, not the model's form.** At 4 per core every core reads 0.89 simdgroups
   with 4 threadgroups queued on it - under one threadgroup in flight per core. The Oct 26 no-stream arm left the reading
   unchanged (3.10 vs 3.11), so it is not a count that excludes memory-stalled simdgroups; it says the chip keeps a small grid

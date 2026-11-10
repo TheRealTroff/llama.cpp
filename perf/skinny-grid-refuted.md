@@ -1,5 +1,10 @@
 # The ffn_down grid fix - refuted, with the inflight inference dead
 
+> **2026-11-10:** this is one of three refutations of the same idea (`skinny-nr0-refuted.md`, `skinny-tpr-bsplit.md`,
+> `skinny-grid-refuted.md`) - "the small matmuls are short of threadgroups / simdgroups". The idea was re-found twice more through
+> new instruments; `op-interaction.md` section 4c says why it keeps appearing and why it is not there, with the re-measurement on
+> today's kernels (both lines).
+
 Status: **refuted 2026-08-25**, same session and branch as `skinny-staging-refuted.md`
 (`metal-skinny-bdirect`, a91b5c485). The last skinny lever with claimed headroom
 (~12% at ffn_down from lifting 160 threadgroups above the residency knee) is measured
