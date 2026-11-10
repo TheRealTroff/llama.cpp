@@ -185,6 +185,32 @@ per byte) and chain length adds nothing - a split-K form is then worth exactly i
 = the shorter chain is part of it. The null: r(s) >= 0.97 everywhere (the grid does nothing at full-length chains; all of the
 ladder is chain length).
 
+### Frozen forecast 5 - the 16-row re-cut on today's kernels, both lines (frozen 2026-11-10 before the first run)
+
+Why run a form the record refuted three times: every August build was the q4_0 kernel of its day; the ud generic tile, the row
+that reads lowest against its ceiling (0.60-0.65), never had its rows re-cut. Two readings of "the 5120-row matmuls run under
+their ceiling", and they disagree on this probe:
+- **work per core** (the reading of this section): a dispatch costs its work plus a fixed part that follows the chain; cutting
+  the same rows into twice the threadgroups changes neither. Ratio 16-row / 32-row = 1.00, plus what the doubled B traffic
+  costs (August: 0 on ffn_down, +4% on gate/up).
+- **threadgroups per core**: the re-cut is the row ladder's s = 2 point without the extra work: the r(2) of forecast 4.
+
+Probe: `GGML_MM_SKINNY_R16=<rows>` on `exp/skinny-r16` (`FC_MUL_MM + 16`: the q4_0 SoA tile and the generic tile as 16-row
+threadgroups of one simdgroup, 32 threads, 3072 B of threadgroup memory instead of 5120; same simdgroups, same K order, B staged
+by 32 threads at 16 activations each). Isolated, n = 8, mirrored reps; ratio T(16-row) / T(32-row):
+
+| row | work per core (forecast) | threadgroups per core would give |
+|---|--:|--:|
+| q4_0 SoA 5120 x 17408 (ffn_down) | 1.00 | 0.91 |
+| q4_0 SoA 5120 x 6144 (out) | 1.02 | 0.92-0.99 |
+| q4_0 SoA 17408 x 5120 (gate/up, control: a full grid) | 1.04 | ~1.0 |
+| q5_K SoA 5120 x 17408 | 1.02 | 0.91 |
+| iq4_xs SoA 5120 x 17408 | 1.02 | 0.97 |
+| q5_K SoA 5120 x 6144 | 1.02 | 0.93 |
+
+Held = ratio >= 0.97 on the three rows where the readings differ by more than the noise (q4_0 down, q5_K down, q5_K out);
+refuted = <= 0.94 there. Byte identity is checked on seeded dumps before any timing is read.
+
 ## 5. Frozen forecast 2 - encode order inside a group (frozen 2026-11-10 before the first run)
 
 Every miss of the law is a small latency chain encoded after a big member (q4 GDN input block 207 us measured, 189 by the
