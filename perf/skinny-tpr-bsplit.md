@@ -1,5 +1,10 @@
 # Rows per simdgroup is already optimal at 16 - and the B stage was hiding 2%
 
+> **2026-11-10:** this is one of three refutations of the same idea (`skinny-nr0-refuted.md`, `skinny-tpr-bsplit.md`,
+> `skinny-grid-refuted.md`) - "the small matmuls are short of threadgroups / simdgroups". The idea was re-found twice more through
+> new instruments; `op-interaction.md` section 4c says why it keeps appearing and why it is not there, with the re-measurement on
+> today's kernels (both lines).
+
 Status: **closed. The lever `ext-at-width7-refuted.md` named is refuted; an incidental find
 beside it is a real win and is NOT in the prod pick.** Code on branch `metal-mm-skinny-tpr`,
 unmerged (`GGML_MM_SKINNY_TPR`, `GGML_MM_SKINNY_BSPLIT`). Notes on `prod`. Measured
