@@ -758,3 +758,33 @@ in their inputs; consume whole values; read the histogram.
   an "interleaved" form; `simdgroup_barrier(mem_none)` does not pin the schedule.
 - **Read the profiler's issue share as a sum test**: issue table = 90% of the wall at three per port means the streams' table costs add with no
   overlap; the stall column then names what is exposed inside that sum, not what sets the ceiling.
+
+## Pricing and building a split-K form of a small-row matmul (2026-11-10, `perf/splitk-single-op.md` on `exp/splitk-single-op`)
+
+A matmul that runs alone in its concurrency group pays a fixed part per dispatch that follows its chain length K
+(`perf/op-interaction.md` section 4c). Splitting K shortens the chain. What was learned building it:
+
+1. **Price it before writing a kernel: run the existing kernel on `(m*s, K/s)`** (`perf/run-shape-ladder.sh`, the
+   `GGML_TEST_MM_SHAPES` hook). Same weight bytes, `s` times the threadgroups, chains `s` times shorter. On the M4 Pro this
+   stand-in was the built kernel's time within 0.01-0.03 on q4_0, q4_K, q5_K and iq4_xs SoA rows. It saturates at 8 slices
+   (16 add nothing).
+2. **Put the slice in the grid, not in the threadgroup.** `tgpig.y = tile*KS + slice`, the base threadgroup unchanged, partial
+   tiles to a scratch after dst, a second dispatch behind a barrier sums them in slice order: 0.82-0.88 per call. `KS` pairs of
+   simdgroups inside one threadgroup (64 x KS threads, KS x the staging) was 0.97 / 1.04 / 1.25 at 2 / 4 / 8 on a
+   160-threadgroup grid: the scheduler places threadgroups, and a KS-fold one is one long unit. That form only paid on a grid
+   that does not fill the cores (the October k/v rows, 32 threadgroups).
+3. **The combine is nearly free, the barrier is not.** A float4-per-thread sum over 40960 outputs costs 0-4 us behind a
+   barrier in the same encoder. But a barrier inside an op ends its concurrency group: on a row that shares its group it cost
+   +35 us per group. Route by shape to the rows that run alone, and decide the route from the op alone (the allocation hook
+   that reserves the scratch and the encode must agree).
+4. **Add the form under a function constant with a `_v` default** (`is_function_constant_defined(..) ? .. : 1`) so the
+   unsplit pipeline does not set it and folds to the old code; prove it with seeded dumps of the whole MUL_MAT suite against the
+   previous binary's (1676 of 1676 per line here).
+5. **It is a numerics change: gate and report it as one.** Slices cut on the format's block (64 for q4_0 SoA, 256 for the
+   K-quants - K = 17408 takes 4, not 8). Pairwise decode KLD at `-b 8 -ub 8` against the unsplit tile with a self arm for the
+   floor (7e-6 / 1.3e-5 mean here). The text forks, so a recorded pick trace cannot pair it (the replay runs 0 desync on a
+   different text); controller arms fork run to run. Speed evidence = the pinned-width round, the controller's own per-width
+   cost line (`spec-ev: ... cost [..]`: only the routed widths move), and the arms whose text happens to hold.
+6. **Scale the round gain by the share of rounds that run the routed widths.** -3..-4% of the width-8 round was +0.8..0.9% at
+   the picks on the standard prompt (wide rounds 18-26% of round time) and ~0.3% on a prompt where the controller rarely
+   goes wide. Read `k hist` and the cost line before quoting a pick-level number for any width-6..8 lever.
