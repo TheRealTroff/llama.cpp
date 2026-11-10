@@ -734,6 +734,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri(ggml_m
     return res;
 }
 
+// GGML_MM_SKINNY_R16=<rows>: skinny matmuls with ne01 in [GGML_MM_SKINNY_R16_MIN, rows] take the 16-row form of their tile
+// (FC_MUL_MM + 16: one simdgroup per threadgroup, twice the threadgroups; perf/op-interaction.md section 4c). 0/unset = off.
+static bool ggml_metal_mul_mm_skinny_r16(const ggml_tensor * op) {
+    static const int env_max = getenv("GGML_MM_SKINNY_R16")     ? atoi(getenv("GGML_MM_SKINNY_R16"))     : 0;
+    static const int env_min = getenv("GGML_MM_SKINNY_R16_MIN") ? atoi(getenv("GGML_MM_SKINNY_R16_MIN")) : 0;
+    const int64_t ne01 = op->src[0]->ne[1];
+    return env_max > 0 && ne01 <= env_max && ne01 >= env_min;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny(ggml_metal_library_t lib, const ggml_tensor * op, bool di, bool halfb) {
     char base[256];
     char name[256];
@@ -783,7 +792,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny(gg
     // 2026-10-30, garbage output). PROBE=1 is q4_0-SoA-only; the constant is always set (the kernel reads it).
     static const int env_gen_probe = getenv("GGML_MM_SKINNY_PROBE") ? atoi(getenv("GGML_MM_SKINNY_PROBE")) : 0;
     const int gen_probe = (env_gen_probe >= 2 && env_gen_probe <= 11) ? env_gen_probe : 0;   // 9-11 = lever probes (half B copy / half accumulators / bit-trick q3_K dequant)   // 2 = cached weights, 3 = no per-k-step barriers, 4-8 = deletion arms (no MMA / no tile loads / no dequant / no A stores / no B staging)
-    snprintf(name, 256, "%s%s%s_ne12=%d_r2=%d_r3=%d_bsp=%d%s%s%s_probe=%d%s", base, soa ? "_soa" : "", soa && gen_exact ? "_ex" : "", ne12, r2, r3, env_bsplit, iq4lut == 1 ? "_iq4lut=1" : iq4lut == 2 ? "_iq4lut=2" : iq4lut == 3 ? "_iq4lut=3" : iq4lut == 4 ? "_iq4lut=4" : iq4lut == 5 ? "_iq4lut=5" : iq4lut == 6 ? "_iq4lut=6" : q5k == 1 ? "_q5k=1" : "", kq2 == 1 ? "_kq2=1" : "", q6k == 1 ? "_q6k=1" : "", gen_probe, halfb ? "_hb=1" : "");
+    // the 16-row form: the generic tile's kernels only (the q4_0 block and _di kernels do not carry it), 32 threads
+    const bool r16 = ggml_metal_mul_mm_skinny_r16(op) && ggml_metal_soa_base_type(op->src[0]->type) != GGML_TYPE_Q4_0 && iq4lut != 4;
+    snprintf(name, 256, "%s%s%s_ne12=%d_r2=%d_r3=%d_bsp=%d%s%s%s_probe=%d%s%s", base, soa ? "_soa" : "", soa && gen_exact ? "_ex" : "", ne12, r2, r3, env_bsplit, iq4lut == 1 ? "_iq4lut=1" : iq4lut == 2 ? "_iq4lut=2" : iq4lut == 3 ? "_iq4lut=3" : iq4lut == 4 ? "_iq4lut=4" : iq4lut == 5 ? "_iq4lut=5" : iq4lut == 6 ? "_iq4lut=6" : q5k == 1 ? "_q5k=1" : "", kq2 == 1 ? "_kq2=1" : "", q6k == 1 ? "_q6k=1" : "", gen_probe, halfb ? "_hb=1" : "", r16 ? "_r16=1" : "");
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -812,16 +823,22 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny(gg
         if (q6k) {
             ggml_metal_cv_set_int16(cv, (int16_t) q6k, FC_MUL_MM + 12);
         }
+        if (r16) {
+            ggml_metal_cv_set_bool(cv, true, FC_MUL_MM + 16);
+        }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
         ggml_metal_cv_free(cv);
     }
 
-    res.nr0  = 32;
+    res.nr0  = r16 ? 16 : 32;
     res.nr1  = 8;
-    res.nsg  = 2;
+    res.nsg  = r16 ? 1 : 2;
     res.smem = (fp ? 8192 + 2048 : 4096 + 1024) + (iq4lut == 4 ? 2048 : 64);   // + the staged iq4_nl table (GGML_MM_SKINNY_IQ4LUT=1|4)
+    if (r16) {
+        res.smem = (fp ? 4096 + 2048 : 2048 + 1024) + 64;
+    }
 
     return res;
 }
@@ -846,7 +863,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny_so
 
     snprintf(base, 256, "kernel_mul_mm_skinny_%s_soa_%s", src0_name, ggml_type_name(op->src[1]->type));
     static const int env_regpad = getenv("GGML_MM_REGPAD") ? atoi(getenv("GGML_MM_REGPAD")) : 0;   // register ladder (exp/issue-probes)
-    snprintf(name, 256, "%s_ne12=%d_r2=%d_r3=%d_bsp=%d_probe=%d_rp=%d", base, ne12, r2, r3, env_bsplit, env_sk_probe, env_regpad);
+    const bool r16 = ggml_metal_mul_mm_skinny_r16(op);
+    snprintf(name, 256, "%s_ne12=%d_r2=%d_r3=%d_bsp=%d_probe=%d_rp=%d%s", base, ne12, r2, r3, env_bsplit, env_sk_probe, env_regpad, r16 ? "_r16=1" : "");
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -859,15 +877,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny_so
         ggml_metal_cv_set_int16(cv, (int16_t) env_bsplit, FC_MUL_MM + 8);
         ggml_metal_cv_set_int16(cv, (int16_t) env_sk_probe, FC_MUL_MM + 13);
         ggml_metal_cv_set_int16(cv, (int16_t) env_regpad, FC_MUL_MM + 14);
+        if (r16) {
+            ggml_metal_cv_set_bool(cv, true, FC_MUL_MM + 16);
+        }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
         ggml_metal_cv_free(cv);
     }
 
-    res.nr0  = 32;
+    res.nr0  = r16 ? 16 : 32;
     res.nr1  = 8;
-    res.nsg  = 2;
-    res.smem = 4096 + 1024;
+    res.nsg  = r16 ? 1 : 2;
+    res.smem = r16 ? 2048 + 1024 : 4096 + 1024;
 
     return res;
 }

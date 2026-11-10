@@ -18518,6 +18518,12 @@ constant short FC_mul_mm_sk_probe [[function_constant(FC_MUL_MM + 13)]];
 // already makes (kernel_cvt_f32_f16_cont into the scratch after dst) - the host passes half strides; the eight f32->half rounds
 // per lane per k-step leave the FP32 pipe the MMA holds, and the B bytes halve. Byte-identical: every form rounds y through half.
 constant bool FC_mul_mm_sk_halfb [[function_constant(FC_MUL_MM + 15)]];
+// GGML_MM_SKINNY_R16 (perf/op-interaction.md section 4c, 2026-11-10): the skinny tiles cut into 16-row threadgroups of one
+// simdgroup (32 threads, twice the threadgroups, the same simdgroups and the same K order - byte-identical). A probe of
+// "threadgroups per core" against "work per core"; the B stage runs on 32 threads (16 activations each).
+constant bool FC_mul_mm_sk_r16 [[function_constant(FC_MUL_MM + 16)]];
+constant bool FC_mul_mm_sk_r16_set = is_function_constant_defined(FC_mul_mm_sk_r16);
+constant bool FC_mul_mm_sk_r16_v   = FC_mul_mm_sk_r16_set ? FC_mul_mm_sk_r16 : false;
 constant bool  FC_mul_mm_q5k_set = is_function_constant_defined(FC_mul_mm_q5k);
 constant short FC_mul_mm_q5k_v   = FC_mul_mm_q5k_set ? FC_mul_mm_q5k : 0;
 // GGML_MM_SKINNY_KQ2=1 (lever 4 of the same note): the stored q4_K/q5_K tiles' superblock header (d, dmin, the 6-bit
@@ -19559,7 +19565,7 @@ kernel void kernel_mul_mm_skinny_t(
     // A tile row-major [row][k]; B tile [k][col]; mc = ma x mb -> [row][col]
     // software-pipelined: slice t+1 is loaded+dequantized into registers while
     // the simdgroup MACs of slice t run
-    constexpr int NR0 = 32;
+    const     int NR0 = FC_mul_mm_sk_r16_v ? 16 : 32;
     constexpr int NR1 = 8;
     constexpr int NK  = 64;
 
@@ -19620,7 +19626,7 @@ kernel void kernel_mul_mm_skinny_t(
 
     // B stage: BPC threads per column, BVL = NK/BPC activations each (GGML_MM_SKINNY_BSPLIT, the q4_0 SoA
     // kernel's form; the generic tile ran the 32-thread loader until 2026-09-18, perf/w8-decomp-sep18.md)
-    const short BPC = FC_mul_mm_sk_bsp ? 8 : 4;
+    const short BPC = (FC_mul_mm_sk_bsp && !FC_mul_mm_sk_r16_v) ? 8 : 4;
     const short BVL = NK/BPC;
     const short bcol = (short)(tiitg/BPC) < nr1 ? (short)(tiitg/BPC) : nr1 - 1;
     const short bsx  = tiitg%BPC;
@@ -19675,6 +19681,22 @@ kernel void kernel_mul_mm_skinny_t(
 
         // the activations rounded through half in every form (f16y)
         if (FC_mul_mm_sk_probe == 8) {
+        } else if (FC_mul_mm_sk_r16_v) {
+            // 16-row form: 32 threads, 4 per column, 16 activations each
+            threadgroup a_t * sbp = sb + (16*bsx)*NR1 + tiitg/4;
+            if (FC_mul_mm_sk_halfb) {
+                device const half4 * y4h = (device const half4 *) y;
+                FOR_UNROLL (short j = 0; j < 4; ++j) {
+                    const half4 v = y4h[j];
+                    sbp[(4*j + 0)*NR1] = (a_t) v.x; sbp[(4*j + 1)*NR1] = (a_t) v.y; sbp[(4*j + 2)*NR1] = (a_t) v.z; sbp[(4*j + 3)*NR1] = (a_t) v.w;
+                }
+            } else {
+                device const float4 * y4 = (device const float4 *) y;
+                FOR_UNROLL (short j = 0; j < 4; ++j) {
+                    const float4 v = y4[j];
+                    sbp[(4*j + 0)*NR1] = (a_t) (half) v.x; sbp[(4*j + 1)*NR1] = (a_t) (half) v.y; sbp[(4*j + 2)*NR1] = (a_t) (half) v.z; sbp[(4*j + 3)*NR1] = (a_t) (half) v.w;
+                }
+            }
         } else if (FC_mul_mm_sk_halfb || FC_mul_mm_sk_probe == 9) {
             // the half copy (or, PROBE=9, the f32 buffer read as half: the lever's instruction mix on garbage values)
             device const half4 * y4h = (device const half4 *) y;
@@ -19976,10 +19998,11 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_f32(
         ushort tiitg[[thread_index_in_threadgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
 
-    threadgroup half * sa = (threadgroup half *)(shmem);
-    threadgroup half * sb = (threadgroup half *)(shmem + 4096);
+    const     int NR0 = FC_mul_mm_sk_r16_v ? 16 : 32;
 
-    constexpr int NR0 = 32;
+    threadgroup half * sa = (threadgroup half *)(shmem);
+    threadgroup half * sb = (threadgroup half *)(shmem + NR0*128);
+
     constexpr int NR1 = 8;
     constexpr int NK  = 64;
 
@@ -20006,7 +20029,7 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_f32(
     device const uint * packs = (device const uint *)(row0 + 2*nblk);
 
     // B stage: BPC threads per column, BVL = NK/BPC activations each (GGML_MM_SKINNY_BSPLIT)
-    const short BPC = FC_mul_mm_sk_bsp ? 8 : 4;
+    const short BPC = (FC_mul_mm_sk_bsp && !FC_mul_mm_sk_r16_v) ? 8 : 4;
     const short BVL = NK/BPC;
 
     const short bcol = (short)(tiitg/BPC) < nr1 ? (short)(tiitg/BPC) : nr1 - 1;
@@ -20073,7 +20096,15 @@ kernel void kernel_mul_mm_skinny_q4_0_soa_f32(
         pa[6] = ta1[2];
         pa[7] = ta1[3];
 
-        if (FC_mul_mm_sk_bsp == 2) {
+        if (FC_mul_mm_sk_r16_v) {
+            // 16-row form: 32 threads, 4 per column, 16 activations each
+            device const float4 * y4 = (device const float4 *) y;
+            threadgroup half * sbp = sb + (16*bsx)*NR1 + tiitg/4;
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                const float4 v = y4[j];
+                sbp[(4*j + 0)*NR1] = (half) v.x; sbp[(4*j + 1)*NR1] = (half) v.y; sbp[(4*j + 2)*NR1] = (half) v.z; sbp[(4*j + 3)*NR1] = (half) v.w;
+            }
+        } else if (FC_mul_mm_sk_bsp == 2) {
             // split B stage, two float4 loads per thread (BVL = 8)
             device const float4 * y4 = (device const float4 *) y;
             const float4 v0 = y4[0];
