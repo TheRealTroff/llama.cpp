@@ -1,4 +1,6 @@
-# Split-K for the 5120-row matmuls that run alone in their group (2026-11-10, owner: "let's lift that stone")
+# Split-K for the 5120-row matmuls that run alone in their group: BUILT + PRICED on both lines 2026-11-10 - width-8 round -3.0% (ud) / -4.2% (q4), +0.8..0.9% at the picks on the standard prompt, a summation-order change (NUM-TG) - NOT ADOPTED, the owner decides
+
+Owner 2026-11-10: "let's lift that stone".
 
 Branch `exp/splitk-single-op` (off prod `23b8f5107`), worktree `llama.cpp-splitk`. Parent: `op-interaction.md` sections 4 and 4c.
 
@@ -66,7 +68,7 @@ Correctness first: `test-backend-ops test -o MUL_MAT` with `GGML_TEST_MM_EVAL_SH
 |---|--:|---|--:|--:|--:|---|---|
 | K = 17408 | 360.0 | mode 2 | 0.916 | 0.837 | 0.816 | 0.94 / 0.87 / 0.84 | 2 of 3 (KS = 4 better by 0.033) |
 | K = 6144 | 125.7 | mode 2 | 0.929 | 0.897 | 0.895 | 0.99 / 0.95 / 0.94 | 0 of 3 (better by 0.045-0.06) |
-| K = 17408 | 360.0 | mode 1 | 0.968 | 1.043 | 1.250 | 0.93 / 0.88 / above KS = 4 | 1 of 3 |
+| K = 17408 | 360.0 | mode 1 | 0.968 | 1.043 | 1.250 | 0.93 / 0.88 / above KS = 4 | 2 of 3 |
 | K = 6144 | 125.7 | mode 1 | 0.952 | 1.066 | 1.275 | 0.93 / 0.90 / above KS = 4 | 2 of 3 |
 
 Per call: mode 2 at KS = 4 is -58.8 us (K = 17408) and -12.9 us (K = 6144); at KS = 8 -66.2 and -13.2.
@@ -170,3 +172,77 @@ Round **-3.0%**. Group walls (us per group, controls agree within 2 us):
 
 The four routed groups return 4.2 ms per round; the gate + up groups that contain an iq4_xs row give 0.3 ms back (cause not
 measured; the q5_K and q4_K pairs do not move). Not routed and still unsplit: q6_K out (9 calls), iq4_nl / iq3_s `ffn_down` (3 each).
+
+The unsplit kernels are untouched by the port: with the constant unset both lines' seeded MUL_MAT outputs are byte-identical to
+the prod kernels' (1676 of 1676 per line against the dumps of `opinteract-nov10/r16`'s base arm; the q4 suite's 1644/1676
+under seed 7 is the same count that arm had).
+
+Numerics on ud (`kld-pair-uddec8-nov10`, 12 chunks, f16 cache, ud pick env, `-b 8 -ub 8`, base = the unsplit tile):
+
+| arm | mean KLD | median | 99.0% | 99.9% | max | same top | RMS dp |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| self | 0 | 0 | 3.7e-5 | 5.2e-5 | 5.9e-5 | 100.000% | 0.001% |
+| `GGML_MM_SKINNY_KS=8` | 1.3e-5 +- 6e-6 | 0 | 4.4e-5 | 2.2e-3 | 0.075 | 99.967 +- 0.016% | 0.119% |
+
+Under the generic tile's own adoption figure on this line (`GGML_MM_SKINNY_GEN`: 2.5e-5 / 99.910%).
+
+## 7. At the picks' controller config (2026-11-10, `fuse-quick/skc-nov10-*`, `skc-nov10-free*`, `GGML_MM_SKINNY_KS=8`)
+
+The lever touches widths 6-8 only, and the controller runs depth 7 on a minority of rounds. Its own cost table (ms per round by
+width, from the `spec-ev` summary line) shows the kernel directly - width 8 moves, nothing else does:
+
+| line, prompt | rounds at depth 3 / 7 | width-4 cost ctl -> KS | width-8 cost ctl -> KS | wide rounds' share of round time |
+|---|--:|--:|--:|--:|
+| ud, quick prompt (1200 tokens) | 315 / 26 | 97.2 -> 97.7 | 145.9 -> 141.5 (-3.0%) | 11% |
+| q4, quick prompt | 278 / 19 | 87.1 -> 87.3 | 120.0 -> 114.8 (-4.3%) | 9% |
+| ud, benchprompt f16 600 | 135 / 31 | 99.5 -> 99.2 | 149.4, 150.1 -> 145.8, 145.4 (-2.8%) | 26% |
+| q4, benchprompt f16 600 | ctl 167 / 19 and 158 / 26, KS 153 / 30 and 158 / 26 | 89.7 -> 89.3 | 123.8, 121.6 -> 117.1, 117.5 (-4.4%) | 18% |
+
+**A recorded pick trace cannot pair this lever.** Replaying one trace control / KS interleaved (4 + 4 per line) gave 0 desync
+and a different text in every KS arm (ud `be98851759af` -> `48c866c01de7`, q4 `10d0f1452d54` -> `21eb189f8a1a`): the replay
+forces the recorded depths onto a text that has left the recording, so its t/s (ud -1.6%, q4 +0.7%) compares two texts under
+picks made for one of them. The pair instrument is for byte-identical levers.
+
+Free-running canonical arms (`run-prod-pick.sh`, control / KS / KS / control per line):
+
+| line | arm | control t/s (sha) | KS t/s (sha) | |
+|---|---|---|---|---|
+| ud | f16 600 | 32.415, 32.327 (`86b6e9b02cf0`) | 32.609, 32.729 (`86b6e9b02cf0`) | **+0.9%, same text and same picks in all four** |
+| ud | Turbo4 600 | 30.414, 30.543 (`abc0c5af7300`) | 31.459 (`fff0c4979d71`), 31.067 (`64fbb927b28d`) | forked, two texts |
+| ud | Turbo4 300 | 32.851, 32.619 (`d180ae89f168`) | 31.955, 32.175 (`ce826d8a3cbd`) | forked |
+| q4 | f16 600 | 34.406, 34.251 (`441120c66064`) | 34.600, 34.628 (`441120c66064`) | **+0.8%, same text; +1.1% on the two runs with the same picks (158 / 26)** |
+| q4 | Turbo4 600 | 34.193, 34.309 (`801cb0758d4e`) | 34.712 (`ae44d18ca4a9`), 34.262 (`8f9227a252c8`) | forked, two texts |
+| q4 | Turbo4 300 | 34.501, 34.510 (`f07b0f8c58e6`) | 34.876 (`86213d038a29`), 34.862 (`7c5254d01b12`) | forked |
+
+The Turbo4 controller arms fork on every KS run and two KS runs of one arm do not agree with each other: these arms decide by a
+cost EMA and sit on logit ties, so a 1e-5-KLD change picks another member of each tie (the q4 Turbo4 300 texts `f07b0f8c58e6`
+and `86213d038a29` are the two pinned-width-8 texts of section 4, swapped). Their t/s (-2.4..+3.2% against the control mean) is the texts', not the
+kernel's. An adoption would re-mint those arms as a new lineage.
+
+## 8. What the stone was hiding
+
+- **The stand-in was the kernel.** A grid of `KS` times the base threadgroups, each walking a K slice, plus a combine dispatch,
+  measures what `(m*s, K/s)` on the existing kernel measured, on every format: q4_0 0.837 / 0.816 (4 / 8 slices) against
+  0.844 / 0.815; ud 0.82-0.88 against 0.84-0.87. The combine costs 0-4 us isolated and nothing visible on the anchor.
+- **The other layout is refuted on these rows.** `KS` walkers inside one threadgroup (the October k/v form) is flat at 2 and
+  slower at 4 and 8: the unit the scheduler places is the threadgroup. Forecast 6 bet on the wrong reading there.
+- **A barrier inside an op ends its concurrency group**, so the form is only for rows that run alone; routed by shape.
+- **Width-8 round: q4 -3.5% (4 slices) / -4.2% (8), ud -3.0%** - at or just under the ceiling of the parent note (~3.8 / ~3.9%).
+- **At the picks: +0.8..0.9% on the standard prompt** (wide rounds are 18-26% of round time there), ~0.3% on a prompt where
+  the controller rarely goes wide. The half-B lever of 2026-11-01 went from +3.3% to +1.0-1.6% the same way.
+- **The price: a new sha lineage on both lines** (decode KLD 7e-6 / 99.98% on q4, 1.3e-5 / 99.97% on ud - inside what the
+  picks already carry, and neither summation order is the more exact one), a re-mint, and `KS` x 160 KB of scratch per routed op.
+
+Forecast 6 ledger: mode 2 isolated 2 of 6 in band (every miss the kernel better than forecast: the combine was charged 10 us
+and costs 0-4); mode 1 4 of 6, but both rows named to separate the readings (KS = 4) fell on the reading I bet against; in-graph `ffn_down` held, out projection missed (54-67% of
+the isolated gain in the group-timed profile); untouched groups held at 4 slices, missed on one group at 8.
+
+Open, if this is taken further: (a) the route misses q6_K out (9 calls), iq4_nl and iq3_s `ffn_down` (3 each) on ud;
+(b) folding the combine into the residual ADD that consumes both rows (an own group of 10.2 us today) - the anchor says
+there is little left to fold; (c) the gate + up groups with an iq4_xs row read +7..+11 us under KS on ud, cause not measured.
+
+## Log
+
+- 2026-11-10: opened; forecast 6 frozen (27e55f9c8); both layouts built on the q4_0 SoA tile (52c9deeb7), mode 1 refuted,
+  mode 2 = the stand-in; route gated to the rows that run alone; ud port on the generic tile; in-graph, KLD and controller
+  config on both lines (2cac9acd5 + this commit). Not merged; the owner decides.
