@@ -102,13 +102,66 @@ under-fill left at s times the grid, read off the q4_0 SoA K=5120 ladder of Oct 
 Band +-0.05 on each ratio. The null that would refute the reading: the 5120-row shortfall is a cost of the long K walk itself
 (activation panel, chain), not under-fill - then the ladder is flat (ratios >= 0.97).
 
-## 5. Open after the ladder
+### Result (2026-11-10, `kvquant-experiments/results/opinteract-nov10/shape-{q4,ud}`, prod binary of Oct 30, 3 mirrored reps, spread <= 1.8%)
 
-- The encode-order question: every miss of the law is a small chain encoded after a big member. If the scheduler starts
-  dispatches in encode order, encoding the chains first is a byte-identical reorder worth ~18 us per q4 GDN input block and
-  ~15 us per q4 attention block (~1 ms/round on q4, ~0.3 ms on ud). Needs a graph-order or encode-order knob; not built.
+| row | T(1) us | s = 2 | s = 4 | s = 8 | forecast (2 / 4 / 8) | in band |
+|---|--:|--:|--:|--:|---|---|
+| q4_0 SoA 5120 x 17408 | 356.8 | 0.908 | 0.844 | 0.815 | 0.95 / 0.83 / 0.78 | 3 of 3 |
+| q4_0 SoA 5120 x 6144 | 124.5 | 0.907 | 0.869 | 0.860 | 0.93 / 0.78 / 0.72 | 1 of 3 |
+| q5_K SoA 5120 x 17408 | 512.9 | 0.957 | 0.837 | - | 0.92 / 0.76 | 1 of 2 |
+| iq4_xs SoA 5120 x 17408 | 446.3 | 0.989 | 0.874 | - | 0.93 / 0.80 | 0 of 2 |
+| q5_K SoA 5120 x 6144 | 183.4 | 0.915 | 0.858 | 0.847 | 0.90 / 0.71 / 0.64 | 1 of 3 |
+| q4_K SoA 5120 x 17408 (no forecast frozen) | 449.6 | 0.967 | 0.836 | - | - | - |
+
+**Score: 6 of 13 ratios inside the band; every miss is the forecast too optimistic (by 0.06-0.21). The null is refuted on
+every row: at 4x the grid the same bytes run 13-16% faster.** What the misses say:
+- The forecast took the whole distance to the pad-ladder ceiling X as recoverable under-fill and transferred the q4_0 SoA
+  K=5120 recovery curve to every kernel. The generic-tile kernels do not reach X by grid size: at 27-32 threadgroups per core
+  they run at 0.76-0.77 of it, in the graph (the 5120x17408 rows) and on this ladder (q5_K at s = 4: 429 us against 332 of work).
+  For those kernels "work at X" overstates what a neighbour or a finer grid can hide by about half.
+- The K=6144 rows saturate at s = 4 (768-K chains are 24 k-steps: the per-threadgroup fixed cost shows).
+- The base rows agree with the graph for the long-K shapes (q4_0 357 isolated vs 364 mode 1, q5_K 513 vs 514, iq4_xs 446 vs 451)
+  and are 6-13% faster isolated for K=6144 (124.5 vs 141, 183 vs 195): for those the in-graph gain may be larger than the ladder's.
+
+**What it prices.** A finer grid of shorter chains on the 5120-row single-op matmuls (a split-K form, s = 4), ceiling before the
+partial-sum combine, taking the ladder's us per call times the calls per width-8 round:
+
+| line | ffn_down | out (6144 x 5120) | total per width-8 round | of the round |
+|---|--:|--:|--:|--:|
+| q4 | -56 us x 64 = 3.6 ms | -16 us x 64 = 1.0 ms | ~4.6 ms of 121.6 | ~3.8% |
+| ud | q5_K -84 x 22, iq4_xs -56 x 24, q4_K -74 x 10, other formats ~0.5 = 4.4 ms | q5_K -26 x 44 + others ~0.4 = 1.6 ms | ~6.0 ms of 155.3 | ~3.9% |
+
+These are single-op groups, so a per-call gain is a wall gain (the prefill rule). Caveats, all of them the reason this is a
+ceiling and not a forecast of a kernel: (a) the probe is not split-K - it has no combine pass and no shared activation panel;
+(b) a real split-K changes the K summation order = NUM-TG on both lines (the `kv-splitk` lineage question, owner's); (c) the
+pick runs the controller's widths, and this is the width-8 round - the half-B lever's +3.3% at width 8 was +1.0..1.6% at
+controller rounds; (d) whether the gain comes from MORE threadgroups or SHORTER chains is not separated: the Oct 30 ladders say
+efficiency follows threadgroups per core and not K (K x16 at 8 per core: 10.7-12.5 k-steps/us/core throughout), which would
+make a 16-row tile (twice the threadgroups, same K order, byte-identical) worth trying before split-K. No knob for rows per
+threadgroup exists; that is a kernel-form experiment.
+
+## 5. Frozen forecast 2 - encode order inside a group (frozen 2026-11-10 before the first run)
+
+Every miss of the law is a small latency chain encoded after a big member (q4 GDN input block 207 us measured, 189 by the
+law; q4 `q | k | v` 268 vs 253). Two readings, one probe:
+- **Late start**: the scheduler starts dispatches in encode order, the chain starts when the big member's queue has drained and
+  then runs its own length. Then encoding the chains FIRST removes the excess: q4 GDN input block 207 -> 189-192, q4 attention
+  block 268 -> 253-258, ud GDN input block 244 -> ~240, ud attention block 360 -> ~357 (no room there).
+- **Loaded chain**: all dispatches start at once and the chain's k-steps run ~2.8x slower on full cores (73 us alone -> ~207).
+  Then the order changes nothing (+-2 us) and only a shorter chain helps (what `kv-splitk` measured: -14..-17 us).
+Probe: `LLAMA_QWEN35_CHAIN_FIRST` (branch only, default 0; bit 0 = the two 48-row projections before the input projection,
+bit 1 = k and v before q; `ggml_build_forward_expand` calls in `src/models/qwen35.cpp`, node order only - same ops, same
+kernels, sha must hold). Measured as group walls (mode 2) on this branch's build, control and probe interleaved.
+
+## 6. Open
+
 - Width 4 (byte-bound): rates for the mv kernels, then the same score.
+- Per-kernel reachable efficiency by grid size (the correction the ladder asks for): the law's `work` for a generic-tile
+  member should be its cost at the group's grid, not at X. Pairs are at -1.5..-3% as it stands.
 - Non-matmul members (GDN kernel, FA) are charged `t - 5 us`; they are single-op groups at width 8, so this is untested.
+- The 16-row tile vs split-K question of section 4 (d).
 
 ## Log
-- 2026-11-10: opened. Law + scores + under-fill table from existing profile pairs; forecast 1 frozen.
+- 2026-11-10: opened. Law + scores + under-fill table from existing profile pairs; forecast 1 frozen (b6dbdf97e), run the same
+  day: 6 of 13 inside the band, all misses optimistic, null refuted, ceiling ~3.8-3.9% of the width-8 round on both lines.
+  Forecast 2 (encode order) frozen.
