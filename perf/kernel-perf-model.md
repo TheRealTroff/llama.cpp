@@ -27,8 +27,8 @@ superseded further down - the Log at the end is newest first).**
   per core. Re-cutting the same rows into more threadgroups or simdgroups was flat or slower in August (three builds, q4_0) and
   on today's kernels on both lines (2026-11-10, `exp/skinny-r16`: 1.13 q4_0, 1.006 q5_K). What touches the fixed part: shorter
   chains (split-K, a numerics change), another op in the same group, fewer dispatches.
-- **Split-K for the single-op 5120-row matmuls, built 2026-11-10 (`splitk-single-op.md`, branch `exp/splitk-single-op`, not
-  merged, the owner's numerics decision):** K slices as grid threadgroups + a combine dispatch reproduce the constant-bytes
+- **Split-K for the single-op 5120-row matmuls, built 2026-11-10 (`splitk-single-op.md`, code on branch `exp/splitk-single-op` only,
+  PARKED 2026-11-11 to ride along with the next lineage change):** K slices as grid threadgroups + a combine dispatch reproduce the constant-bytes
   ladder on every format (per call 0.82-0.88 at 4-8 slices); width-8 round -4.2% q4 / -3.0% ud; +0.8..0.9% at the picks. K
   slices inside one threadgroup are flat or slower on a full grid. A barrier inside an op ends its concurrency group: only for
   rows that run alone. To price a split-K, run the existing kernel on `(m*s, K/s)` (`perf/run-shape-ladder.sh`).

@@ -759,7 +759,7 @@ in their inputs; consume whole values; read the histogram.
 - **Read the profiler's issue share as a sum test**: issue table = 90% of the wall at three per port means the streams' table costs add with no
   overlap; the stall column then names what is exposed inside that sum, not what sets the ceiling.
 
-## Pricing and building a split-K form of a small-row matmul (2026-11-10, `perf/splitk-single-op.md` on `exp/splitk-single-op`)
+## Pricing and building a split-K form of a small-row matmul (2026-11-10, `perf/splitk-single-op.md`; the kernel is on `exp/splitk-single-op` only, parked 2026-11-11 for the next lineage change)
 
 A matmul that runs alone in its concurrency group pays a fixed part per dispatch that follows its chain length K
 (`perf/op-interaction.md` section 4c). Splitting K shortens the chain. What was learned building it:
@@ -787,8 +787,8 @@ A matmul that runs alone in its concurrency group pays a fixed part per dispatch
    cost line (`spec-ev: ... cost [..]`: only the routed widths move), and the arms whose text happens to hold.
    **The pairwise number is the size of the move, not its sign - run the paired bf16 step before reporting, not when asked.**
    Both arms' logits written with `--kl-divergence-base` at the routed width (24 chunks, to match the reference), then
-   `perf/kld-fisher.py bf16.dat unsplit.dat split.dat` and the per-position difference (mean with its sem, the same without
-   the worst chunk, the sign split, top-token discordants). ~45 min for both lines; here +1.8e-5 +- 2.1e-5 (q4) and +6.1e-5 +-
+   `perf/kld-fisher.py bf16.dat unsplit.dat split.dat --out rows.npz` and `perf/kld-paired.py rows.npz` (the per-position
+   difference: mean with its sem, the same without the worst chunk, the sign split, top-token discordants). ~45 min for both lines; here +1.8e-5 +- 2.1e-5 (q4) and +6.1e-5 +-
    7.5e-5 (ud, one position of chunk 6 = the whole mean; -1.3e-5 without it) = indistinguishable. "Neither summation order is
    the more exact one" is an argument; the first report carried it in place of this run. An independent perturbation of
    pairwise size e raises the expected distance from a third point by e's own KL, so a tilt of that size is not a sign either.

@@ -1,6 +1,22 @@
-# Split-K for the 5120-row matmuls that run alone in their group: BUILT + PRICED on both lines 2026-11-10 - width-8 round -3.0% (ud) / -4.2% (q4), +0.8..0.9% at the picks on the standard prompt, a summation-order change (NUM-TG) - NOT ADOPTED, the owner decides
+# Split-K for the 5120-row matmuls that run alone in their group: BUILT + PRICED on both lines 2026-11-10 - width-8 round -3.0% (ud) / -4.2% (q4), +0.8..0.9% at the picks on the standard prompt, a summation-order change (NUM-TG), indistinguishable from the unsplit kernel against bf16 - PARKED 2026-11-11, to ride along with the next lineage change; THE CODE IS ON THE BRANCH ONLY
 
 Owner 2026-11-10: "let's lift that stone".
+
+**Status: PARKED 2026-11-11.** Owner: "I think I'm going to take your original advice and park this for now (note on prod though) and combine it with something that already changes the lineage". This note, the pointers to it and the
+skill section are on prod; the kernel, the route, the allocation hook and the eval-shape test hook are NOT - they live on
+`exp/splitk-single-op` (worktree removed, branch kept). Nothing in a pick changes.
+
+**To take it up when a lineage move is being made anyway** (any NUM-class adoption or re-mint that touches the widths 6-8
+arms on a line):
+1. Merge or rebase `exp/splitk-single-op` onto prod (six Metal backend files + `tests/test-backend-ops.cpp`; the form sits
+   under `FC_mul_mm_sk_ks`, unset = the old pipelines byte for byte - re-prove with the seeded MUL_MAT dumps, section 6).
+2. The flag is `GGML_MM_SKINNY_KS=8` on both lines (mode 2 and the route - ne01 = 5120, K >= 6144, widths 6-8 - are the
+   defaults). It needs a manifest entry in `perf/pick.sh` (class NUM-TG, both lines); none exists.
+3. Gate: MUL_MAT eval suite + the real shapes (`GGML_TEST_MM_EVAL_SHAPES`), the pinned width-8 round, the controller's
+   `cost [..]` line. The texts fork: mint, do not replay (section 7).
+4. Numerics are priced (sections 5, 6, 9); re-run section 9 only if the kernel or the files changed.
+The harness scripts of this note are on the branch under `perf/splitk-harness/` (they carry the session's absolute paths:
+set `B` and `SP`); `perf/kld-paired.py` (the paired reading of a `kld-fisher.py --out` rows file) is on prod.
 
 Branch `exp/splitk-single-op` (off prod `23b8f5107`), worktree `llama.cpp-splitk`. Parent: `op-interaction.md` sections 4 and 4c.
 
@@ -249,8 +265,7 @@ kernel as the base), which prices the size of the move and not its sign. This is
 (`w6-verify-cliff.md`, "The paired run against the trained model"): both arms' width-8 decode logits (`-b 8 -ub 8`, f16
 cache, the line's pick env, 24 chunks) written with `--kl-divergence-base`, then `perf/kld-fisher.py bf16.dat unsplit.dat
 ks8.dat` over the same 24,552 positions against the Spark bf16 reference (`kld-base-kld-bf16ref-sep08.dat`, sha256 checked
-after the copy from the share). Harness: `splitk_bf16pair.sh` + `splitk_paired.py` (session scratchpad; the recipe is these
-three commands).
+after the copy from the share). Harness: `perf/splitk-harness/splitk_bf16pair.sh` (branch) + `perf/kld-paired.py`.
 
 | arm vs bf16 | mean KLD | median | 99.9% | max | same top | PPL |
 |---|---:|---:|---:|---:|---:|---:|
@@ -307,3 +322,4 @@ trained. The lineage cost (texts fork, the wide-round arms re-mint) stands; an a
 - 2026-11-11: the paired run against the bf16 as-trained reference (section 9), after the owner asked whether the KLD was
   against the trained model: it was not; now it is - indistinguishable on both lines. The "neither order is the more exact
   one" sentences struck.
+- 2026-11-11: PARKED. Owner: "I think I'm going to take your original advice and park this for now (note on prod though) and combine it with something that already changes the lineage". Docs + skill section + `perf/kld-paired.py` to prod; code stays on the branch; worktree removed.

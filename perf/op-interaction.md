@@ -309,7 +309,7 @@ dispatch and reads low for the same reason.
   s = 4 before a combine pass (section 4). A summation-order change: NUM-TG, the owner's decision. **BUILT the same day
   (`splitk-single-op.md`, branch `exp/splitk-single-op`): the ladder was the kernel - K slices as grid threadgroups + a combine
   dispatch give the width-8 round -4.2% (q4) / -3.0% (ud), +0.8..0.9% at the picks on the standard prompt; K slices inside
-  one threadgroup are flat or slower. Not adopted, the owner decides.**
+  one threadgroup are flat or slower. PARKED 2026-11-11 (owner: combine it with something that already changes the lineage; against bf16 the split and unsplit kernels are indistinguishable); the code is on the branch only.**
 - Sharing it: a second op in the same concurrency group pays only its saturated work (the law of section 2). The partition is
   set by data dependencies and the hazard tracker; the single-op groups are single because the next op reads their output.
   Encode order inside a group (section 5) was the part of this still on the table, and it is taken on ud.
@@ -445,7 +445,7 @@ Why q4 at width 4 goes the other way was not measured.
 - Non-matmul members (GDN kernel, FA) are charged `t - 5 us`; they are single-op groups at width 8, so this is untested.
 - ~~The 16-row tile vs split-K question of section 4 (d).~~ Closed by the August record (section 4b) and re-measured on
   today's kernels, both lines (forecast 5); section 4c is the explanation. What is left for the 5120-row single-op matmuls is
-  split-K = a numerics decision (owner's). **Built and priced 2026-11-10 evening: `splitk-single-op.md`.**
+  split-K = a numerics decision (owner's). **Built and priced 2026-11-10 evening, parked 2026-11-11 for the next lineage change: `splitk-single-op.md`.**
 - What the fixed part of a dispatch physically is (section 4c): about half to one threadgroup run, follows K. Not identified.
 
 ## Log
