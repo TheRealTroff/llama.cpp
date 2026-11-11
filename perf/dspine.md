@@ -141,6 +141,23 @@ The perfect choice sends 11-13% of rounds deep at 273 ms. Fixed deep depths neve
 - ud has no 16-column tile: its skinny kernel is the generic-format one, capped at 8 columns.
 - Registers: the notes' register walls are at widths 6..8 for the register-tile kernels (`ext-at-width7-refuted.md`: 32 accumulators at 8 columns spill, 1.63x worse than skinny; `decode-width-frontier.md`: scalar width 6, 22% stall) and for taller FA tiles (`fa-w8-gqa-tile.md` Form B). The 16-column skinny tile was read as issue-bound, not register-bound.
 
+### Night of 2026-11-11 (owner: "I think that sounds fantastic. Go for 1-3"): the Q4_0 SoA file, and DSpine against the pick under the controller
+
+**The pure Q4_0 SoA drafter file** (`~/play/Qwen3.8-27B-DSpine-b16-pureQ4_0-SOA-V1-FOLD-UD.gguf`, 1.46 GB): the DFlash2 recipe (`drafter-quant-routing.md`) on the published file - `llama-quantize --allow-requantize --pure ... Q4_0` (the `dspine_*` projections stay BF16, the codebook goes Q4_0), `llama-gguf-repack --verify --exclude 'dspine_'` (26 tensors to `Q4_0_SOA`; the codebook must stay plain, `get_rows`), `llama-dspine-fold` with the ud target. benchprompt (8297 tokens), ud f16, depth 7, window 8192: lattice sync 16.3 -> 13.9 ms (DFlash2 13.4), accepted 222 -> 221 of 300, `9c53aaade052` both. Used for everything below.
+
+**DSpine against the pick, both under the controller** (`run-session.sh` arm `ev`, `pilot10`, Turbo4, LV=3, two alternating passes per line; DSpine = that file + `LLAMA_DRAFT_WINDOW=8192`, the pick's widths {3,7} and seeds unchanged; binary `exp/dspine` 11-11 17:44 for both; TAGs `dspine-ev-nov11-{ud,q4}-{dflash2,dspine}-p{1,2}`):
+
+| line | arm | t/s all (p1 / p2) | acceptance | thinking | prose | code | tool calls |
+|---|---|--:|--:|--:|--:|--:|--:|
+| ud | the pick (DFlash2) | 29.68 / 29.75 | 66% | 27.8 / 27.4 | 28.9 / 29.9 | 44.7 / 43.7 | 40.0 / 40.0 |
+| ud | DSpine | 31.01 / 31.10 | 70% | 28.6 / 28.5 | 30.3 / 30.6 | 46.5 / 45.1 | 46.2 / 45.6 |
+| q4 | the pick (DFlash2) | 33.74 / 33.74 | 64% | 30.8 / 30.7 | 33.1 / 33.4 | 46.7 / 46.3 | 48.0 / 47.5 |
+| q4 | DSpine | 34.99 / 35.15 | 66-67% | 31.7 / 31.7 | 34.6 / 34.7 | 51.7 / 51.8 | 55.6 / 55.7 |
+
+**+4.5% on ud, +3.7 / +4.2% on q4, every segment ahead on both lines, each arm repeating within 0.5%.** With today's kernels and no controller change.
+
+**The window's per-request rebuild.** Each request starts by clearing the drafter cache and re-injecting sink + window from the feature ring (`begin()` resets `windowed`, the next `apply_window()` rebuilds). Timed from the log timestamps of the pinned depth-7 session runs: 0.065 s per rebuild at window 1024 (35 per session, 2.3 s, both drafters), **0.52 s at window 8192** (28, 14.5 s = 2.4% of the decode time). It is inside every window-8192 number above. The ring holds raw features, 25600 floats a row: ~845 MB per slot at 8192 against ~110 MB (arithmetic, RSS not checked). Why it exists: the KV cache frees cells without moving anything and attention spans up to the highest used cell; a request's new prompt rows are appended past the end BEFORE the old ones are evicted. Fix written on `exp/drafter-evict-first` (off prod, `LLAMA_DRAFT_EVICT_FIRST=1`, default off): evict before each injection, so the new rows take the freed cells. Not built or tested as of this entry.
+
 ### The defect the replay found: a causal drafter aborted at the first window re-injection (`5a466a314`)
 
 Turn 2 (context 1580 > sink 64 + window 1024): `init: sequence 0 positions are not continuous`, then `GGML_ASSERT(rc == 0 && "DFlash: sink+window re-injection failed")`. `llama_decode` allowed position gaps only for NON-causal embedding batches (`pos_gaps_ok`); DSpine sets causal attention on the drafter context. A DFlash drafter's embedding batches only project and inject K/V, no attention runs, so the gap is harmless either way: `pos_gaps_ok` now also holds for `LLM_ARCH_DFLASH`. The cold prompts (< 1088 tokens) never reached the window; the first run of the smoke prompt list should have included an 8K prompt. After: benchprompt (8297 tokens) ud f16 depth 7 = `9c53aaade052`, the mint's text.
