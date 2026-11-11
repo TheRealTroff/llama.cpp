@@ -27,7 +27,7 @@ if [ -z "${CAFFEINATED:-}" ]; then
 fi
 
 B=${B:-/Users/troff/play/llama.cpp-prod}
-BIN=$B/build/bin
+BIN=${BIN:-$B/build/bin}   # BIN=<other tree>/build/bin: this tree's harness on another tree's binary
 # M/MD are overridable so this harness can measure a different target without anyone
 # hand-rolling a server invocation - that is the trap the whole file exists to prevent.
 # ARMS filters which labels run (whole labels, space separated - not substrings); default is all of them.
@@ -78,6 +78,8 @@ pick_check "$LINE" || exit 1
 # GGML_FA_GQA_W3_NWG on f16 width-3 GQA calls; README 2026-09-25 afternoon).
 pick_env "$LINE" f16;    F16_PICK_ENV=("${PICK_ENV[@]}")
 pick_env "$LINE" turbo4; TURBO_PICK_ENV=("${PICK_ENV[@]}")
+# the pinned-depth Turbo4 form (the manifest without the controller flags): the sha arm of the thinking-on arms below
+PICK_SPEC_EV=0 pick_env "$LINE" turbo4; TURBO_D3_ENV=("${PICK_ENV[@]}")
 PICK_ENV=("${F16_PICK_ENV[@]}")
 pick_args "$LINE" f16;   M=$PICK_MODEL; MD=$PICK_DRAFTER
 TURBO=${TURBO:-0}
@@ -106,6 +108,14 @@ fi
 PICK_SPEC=(-md "$MD" --spec-type draft-dflash --spec-draft-n-max "$F16_DEPTH")
 TURBO_SPEC=(-md "$MD_TURBO" --spec-type draft-dflash --spec-draft-n-max "$PICK_DEPTH_LINE")
 MTP_SPEC=(--spec-type draft-mtp --spec-draft-n-max 1)
+TURBO_D3_SPEC=(-md "$MD_TURBO" --spec-type draft-dflash --spec-draft-n-max "$PICK_DEPTH")
+# Thinking-on arms (2026-11-11, owner: "I would *love* to have a number where the thinking about how to summarize the
+# C++ code is included"). Every other arm renders thinking off (pick_prompt). These send the raw benchprompt as one chat
+# turn to a server launched like perf/serve.sh (--reasoning-effort medium = thinking on, no effort sentence) and run to
+# the natural stop, THINK_CAP tokens at most. Output: tokens and t/s per segment, two shas (thinking / answer).
+THINK_EFFORT=${THINK_EFFORT:-medium}
+THINK_CAP=${THINK_CAP:-4096}
+THINK_RAW=${THINK_RAW:-/Users/troff/play/benchprompt.txt}
 PROMPT_FILE=$(pick_prompt /Users/troff/play/benchprompt.txt)  # chat-templated since 2026-09-17 evening; PICK_CHAT=0 = the raw lineage
 BASE_SPEC=(--spec-type none)
 
@@ -121,11 +131,11 @@ echo "spec   : ${PICK_SPEC[*]}"
 echo "prompt : $PROMPT_FILE (PICK_CHAT=$PICK_CHAT)"
 echo
 
-# label, n_predict, env-array-name, spec-array-name, [kv: f16 (default) | turbo4]
+# label, n_predict, env-array-name, spec-array-name, [kv: f16 (default) | turbo4], [mode: think = a thinking-on arm]
 # kv=turbo4 switches the model, the allocation and the cache type to the Turbo4 line;
 # the draft KV stays f16 (a Turbo4 draft KV is a memory-first option, +1.35% round).
 run_one() {
-  local label=$1 npred=$2 envname=$3 specname=$4 kv=${5:-f16}
+  local label=$1 npred=$2 envname=$3 specname=$4 kv=${5:-f16} mode=${6:-}
   local model=$M ctx=10240
   local -a kvargs=(-ctk f16 -ctv f16)
   if [ "$kv" = turbo4 ]; then
@@ -139,6 +149,7 @@ run_one() {
   local -a envv specv
   eval "envv=(\"\${$envname[@]}\")"
   eval "specv=(\"\${$specname[@]}\")"
+  [ "$mode" = think ] && specv+=(--reasoning-effort "$THINK_EFFORT")
 
   if lsof -ti :$PORT >/dev/null 2>&1; then
     echo "[$label] ABORT: port $PORT busy before start (stale server?)"; return 1
@@ -159,6 +170,9 @@ run_one() {
     echo "[$label] ABORT: port $PORT is served by another process, not our server"
     kill -9 $pid 2>/dev/null; return 1; }
 
+  if [ "$mode" = think ]; then
+    python3 "$B/perf/think-arm.py" "$PORT" "$THINK_RAW" "$OUT/$TAG-$label.json" "$label" "$THINK_CAP"
+  else
   python3 -c "
 import json
 p = open('$PROMPT_FILE').read()
@@ -176,6 +190,7 @@ open('/tmp/prodpick-$label.txt','w').write(c)
 print('[%-22s] n_predict=%-4s %6.3f t/s  acc=%5.1f%%  n=%d  sha1=%s'
       % ('$label', '$npred', t.get('predicted_per_second',0), acc, t.get('predicted_n',0), sha))
 "
+  fi
   kill -TERM $pid 2>/dev/null
   for i in $(seq 1 25); do kill -0 $pid 2>/dev/null || break; sleep 1; done
   kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null
@@ -210,6 +225,12 @@ if [ "$TURBO" = 1 ]; then
   # the Turbo4 no-spec anchor (width 1 on the Turbo4 cache: the route GGML_FA_GQA_WMIN=1 moved off the vec kernel,
   # per-slot-ctx.md Resolution 2026-09-24; the depth-3 arms above verify at width 4 and never see it)
   run_one "turbo4-b1-300"    300 TURBO_PICK_ENV BASE_SPEC turbo4
+  echo
+  echo "--- Turbo4, thinking on (effort $THINK_EFFORT, benchprompt as one chat turn, to the natural stop): pinned depth $PICK_DEPTH"
+  echo "    = the sha arm, the pick = the t/s, no speculation = the anchor ---"
+  run_one "turbo4-think-d$PICK_DEPTH" 0 TURBO_D3_ENV   TURBO_D3_SPEC turbo4 think
+  run_one "turbo4-think"     0 TURBO_PICK_ENV TURBO_SPEC    turbo4 think
+  run_one "turbo4-think-b1"  0 TURBO_PICK_ENV BASE_SPEC     turbo4 think
 fi
 
 if [ "${MULTISLOT:-1}" = 1 ]; then
