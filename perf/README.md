@@ -33,6 +33,36 @@ one level down, and it bit the `GGML_MV_EXT_V2` work on 2026-08-22.
 
 ## The prod pick
 
+**2026-11-11 (owner: "The fix is a no-brainer"; "Yes" to a thinking-on arm; "I would *love* to have a number where the thinking
+about how to summarize the C++ code is included"): two prod changes, no pick change.**
+(1) **`GGML_SSM_CONV_WB` conv-carry fix on prod (`7d72a559c`, picked from `exp/dspine`)**: draft depth 8 and up gave wrong text
+(section "Depth must stay <= 7" below); depth <= 7 is untouched by construction. Gate `prodpick-nov11-convwb-{ud,q4}` (binary
+11-11 16:07, the full harness): every fixed-arm sha = the Nov 10 mint's on both lines, multi-slot split + classes (short + long)
+PASS, vision PASS; ud f16 32.20 / 32.48 at 300, 32.26 / 32.36 at 600, Turbo4 32.92 at 300, 30.57 / 30.58 at 600, b1 13.05; q4 f16
+32.83 / 32.80, 34.48 / 34.44, Turbo4 34.55, b1 14.45. q4 Turbo4 600 (the controller arm) read `9e49b3d13b31` then the record
+`801cb0758d4e`, its known pair; replay gate `replaygate-nov11-convwb` (record on the pre-fix build `cf1082589`, replay x3 on
+prod): `10d0f1452d54` x4, 297 picks, 0 desync.
+(2) **Thinking-on arms in the mint (`run-prod-pick.sh` under `TURBO=1`, `perf/think-arm.py`).** Until today EVERY arm of the mint,
+the depth corpus, the long-context pick and the multi-slot gates rendered thinking off (`pick_prompt` ends with an empty think
+block); only the session corpus (xhigh) and live serving (medium) think. The new arms send the raw benchprompt as one chat turn
+to a server launched like `serve.sh` (`--reasoning-effort medium`), to the natural stop: `turbo4-think-d3` (pinned depth, the sha
+arm), `turbo4-think` (the pick), `turbo4-think-b1` (no speculation). Two shas per arm, thinking / answer. First readings, each
+arm run twice with identical shas (TAGs `think-nov11-*`, `thinkarm-nov11-{ud,q4}`):
+
+| arm | ud tokens (think + answer) | ud t/s | ud sha | q4 tokens | q4 t/s | q4 sha |
+|---|--:|--:|---|--:|--:|---|
+| pinned depth 3 | 453 + 489 | 27.9-28.2 | `b25ab26e0696` / `ce68a3dfa8fc` | 416 + 581 | 31.2 | `936bb8d4bda4` / `46551bf29983` |
+| the pick (controller) | 453 + 493 | 27.2-27.5 | `b25ab26e0696` / `8e8c694014c8` | 448 + 519 | 32.0 | `a8c43ad4a252` / `a48ac58ac45b` |
+| no speculation | 441 + 474 | 13.0-13.1 | `05d8db2eee6b` / `23eead18837b` | 420 + 516 | 14.5 | `3e7c0e849940` / `e19e0b5db88a` |
+
+Readings: against the thinking-off 600 arms the picks are -6% (q4) to -10% (ud) and acceptance falls from ~65% to 57-59%;
+speculation is worth 2.1-2.2x (2.4-2.5x on the thinking-off 300 arms); at medium about half the output is thinking and it
+decodes like the answer. **The controller is -2.5% under pinned depth 3 on ud and +2.7% over it on q4, both signs repeated
+twice** - its widths and cost table were fitted on thinking-off text; not re-fitted. The ud no-speculation text differs from the
+speculative ones (the thinking-off arms agree): the fork token's top two are 0.008 log-prob apart (' start' -1.154, ' always'
+-1.162), a tie. One xhigh run on ud (the pick, `think-nov11-ud-ev-xhigh`): 1460 thinking tokens at 25.2 t/s, acceptance 50.7%
+(clipped note style), then a 2461-token answer at 32.3 t/s, 69%; all 29.2 t/s. No full mint was run with the new arms.
+
 **2026-11-10 midday (owner: "Agreed" to taking the reorder to adoption on ud): `exp/op-interaction` MERGED (`ef285eba7`) and
 `LLAMA_QWEN35_CHAIN_FIRST=1` PICKED on the ud line (BI class; q4 unchanged).** The graph builder expands the two 48-row GDN
 projections before the GDN input projection, so the group's short chains are encoded first; dispatches of a concurrency group
@@ -971,11 +1001,12 @@ d=8 drops onto mul_mm and the round cost doubles. dflash clamps itself to 7 via 
 drafter's block size; **MTP does not** - `--spec-draft-n-max 8` is accepted and lands at
 11.9 t/s, slower than not speculating at all (slope-sweep.md).
 
-**2026-11-11: depth 8 and up is also WRONG on prod, not only slow.** With `GGML_SSM_CONV_WB=1` (in both
+**2026-11-11: depth 8 and up ~~is~~ WAS also WRONG on prod, not only slow.** With `GGML_SSM_CONV_WB=1` (in both
 picks) the conv-state carry drops every copy and the kernel writes 8, so from draft depth 8 the recurrent
 state past the eighth slot is stale and the text changes (found with the DSpine drafter, block 16; the
-no-speculation text is the reference). Fixed on `exp/dspine` (`d9006a401`), NOT on prod - the owner decides.
-Depth <= 7 is unaffected. Note: `perf/dspine.md` on that branch; the hunt is in the divergence skill.
+no-speculation text is the reference). ~~Fixed on `exp/dspine` (`d9006a401`), NOT on prod - the owner decides.~~
+**FIXED ON PROD the same evening (`7d72a559c`; gate in the 2026-11-11 entry of "The prod pick"): depth 8 and up is
+correct again and still slow.** Depth <= 7 is unaffected. Note: `perf/dspine.md` on that branch; the hunt is in the divergence skill.
 
 ### GGML_MV_REPACK is worth +9.3% and ~~is NOT in the pick above~~ (2026-08-23)
 

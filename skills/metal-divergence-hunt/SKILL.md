@@ -186,7 +186,7 @@ draft depth 8..15 on both lines, acceptance erratic, deterministic. Steps 0 and 
 runs: rerun = same sha; the full pick env stripped = the no-speculation text; strip by group (MM / MV / FA /
 GDN+SSM / rest), then one flag at a time = `GGML_SSM_CONV_WB`. Cause: the copy side skipped every CPY matching the
 conv-carry predicate, the op side absorbed at most 8 (`GGML_METAL_SSM_CONV_WB_MAX`); a conv carries verify rows + 1
-copies, so the ninth slot was never written (fix `d9006a401` on `exp/dspine`: the copy side counts the same way).
+copies, so the ninth slot was never written (fix `d9006a401` on `exp/dspine`, on prod as `7d72a559c`: the copy side counts the same way).
 
 - **The reference for a spec defect is the no-speculation text of the same prompt, and "strip everything" is the
   first trial, before any group.** If the bare env reproduces the reference, the cause is a flag and Step 1 (an
