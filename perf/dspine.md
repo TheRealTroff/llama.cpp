@@ -1,6 +1,8 @@
 # DSpine drafter (tencent/Qwen3.8-27B-DSpine-b16) on the fork (2026-11-11, owner: "I would like to try this ... I would rather you wrote the new code")
 
-Status: **PORTED on `exp/dspine` (worktree `~/play/llama.cpp-dspine`), runs on both lines, output = the no-speculation text at every depth 1..15. First acceptance numbers are in (eight cold prompts, one run): at equal depth DSpine sits a few percent UNDER DFlash2, its gain is the block past 7, and that block is not worth its round today (width 9..16 costs a flat ~300 ms against 144 ms at width 8). A prod defect found on the way is fixed on this branch (`d9006a401`, below) and is the owner's to pick onto prod. Nothing merged. Open items at the end.**
+Status, 2026-11-11 evening (supersedes the line struck below): **PORTED on `exp/dspine`, lossless at every depth 1..15, and on the agent session with thinking on it reproduces the model card: at equal depth it is level with DFlash2 (4.19 vs 4.12 committed per round at depth 7), at the full block with its trained 8192 window +23% (5.07 vs 4.12; the card's agent rows: +15..+31%). It is not faster here because a width-16 round costs ~400 ms against 163 ms at width 8: pinned depth 15 runs at 12.7 t/s against 25.6. Priced: tuned width 9..16 kernels on the existing slope (273 ms) and a PERFECT per-round depth choice = about +10% over DFlash2's perfect choice on that session; a real controller keeps a fraction. The conv-carry fix is on prod (`7d72a559c`). A second defect of this port (a causal drafter aborted at the first window re-injection) is fixed (`5a466a314`). Section "The session replay" below; open items at the end.**
+
+~~Status: **PORTED on `exp/dspine` (worktree `~/play/llama.cpp-dspine`), runs on both lines, output = the no-speculation text at every depth 1..15. First acceptance numbers are in (eight cold prompts, one run): at equal depth DSpine sits a few percent UNDER DFlash2, its gain is the block past 7, and that block is not worth its round today (width 9..16 costs a flat ~300 ms against 144 ms at width 8). A prod defect found on the way is fixed on this branch (`d9006a401`, below) and is the owner's to pick onto prod. Nothing merged. Open items at the end.**~~ (the equal-depth deficit is a property of the short thinking-off prompts, not of the drafter)
 
 ## What DSpine is, in the terms of this tree
 
@@ -50,9 +52,9 @@ Committed tokens per round (accepted + 1):
 | 07-shell-script | 3.30 | 3.23 | 4.29 | 4.62 | 5.17 |
 | 08-story | 2.14 | 1.88 | 2.27 | 1.92 | 1.92 |
 
-- **At equal depth DSpine is under DFlash2 on 7 of 8 prompts at depth 7 (-0..-15%) and 7 of 8 at depth 3.** Position 1 survives about equally; the gap opens at position 2.
+- **At equal depth DSpine is under DFlash2 on 7 of 8 prompts at depth 7 (-0..-15%) and 7 of 8 at depth 3 - ON THESE PROMPTS (cold, short, thinking off). On the agent session it is level (below).** Position 1 survives about equally; the gap opens at position 2.
 - **Past depth 7 it gains only where survival stays high**: JSON 7.5 -> 13.0, math 5.2 -> 7.1; prose, chat and story gain nothing.
-- Consistent with the model card, which compares DSpine at block 16 against DFlash2 at block 8: GSM8K 7.20 vs 5.69 there, 7.14 vs 5.66 on the math prompt here. The card never claims equal-depth parity.
+- Consistent with the model card, which compares DSpine at block 16 against DFlash2 at block 8: GSM8K 7.20 vs 5.69 there, 7.14 vs 5.66 on the math prompt here. The card never claims equal-depth parity. Every row of the card is reasoning on (`low` / `xhigh`), 4096+ tokens, BF16; its lowest DFlash2 row is 3.89 - the free-prose prompts here (DFlash2 at ~2.4) are a regime the card does not contain.
 - Every depth-7 and depth-15 text equals DFlash2's depth-7 text (same sha, all eight prompts). The depth-3 shas differ between the drafters on four prompts, as DFlash2's own depth-3 and depth-7 shas do: the width-4 numerics class with different round boundaries, not a DSpine property. Not chased.
 
 Is the gap the port or the model? Kill-switch arms, depth 7, four prompts (TAGs `dspine-abl-nov11-*`), committed per round:
@@ -81,9 +83,42 @@ What tuned wide kernels would have to deliver, from the per-round accepted count
 
 This is arithmetic on measured components, not a measurement. Reading: with today's kernels DSpine is -5..-6% against DFlash2 and the deep block is never worth its round. With width-16 kernels on the existing 12 ms-per-row slope and a per-round oracle, DSpine reaches +3% over DFlash2's oracle on this corpus, all of it on JSON (+17%) and math (+9%). The break-even for a deep round is `cost(16) / cost(8) < E[committed at 15] / E[committed at 7]`, about 1.8 at 97% per-position survival: under ~260 ms where the route costs ~345 today.
 
+## The session replay: the card's regime (2026-11-11 evening, owner: "I'm surprised it didn't do better though?")
+
+`run-session.sh` replay of `pilot10` (37 assistant turns, context 0.6K -> 43K, thinking on at xhigh, ~16K generated), ud Turbo4, pinned depths, ONE pass, `LV=5`; TAGs `dspine-sess-nov11-ud-dflash2`, `dspine-sess-nov11b-ud-dspine`, `dspine-sess-nov11b-ud-dspine-w8192`. Teacher-forced: every arm sees the same prompts; texts fork inside a turn, so per-segment numbers carry that noise. Committed tokens per round (segment tokens / (tokens - accepted)):
+
+| arm | thinking | prose | code | tool calls | all | t/s all |
+|---|--:|--:|--:|--:|--:|--:|
+| DFlash2 d7 | 3.95 | 3.94 | 7.12 | 4.36 | 4.12 | 25.6 |
+| DSpine d7 | 3.95 | 4.08 | 6.70 | 4.64 | 4.19 | 25.6 |
+| DSpine d15, the pick's `LLAMA_DRAFT_WINDOW=1024` | 4.78 | 4.42 | 10.24 | 4.38 | 4.83 | 12.2 |
+| DSpine d15, `LLAMA_DRAFT_WINDOW=8192` (as trained) | 5.27 | 4.66 | 11.65 | 3.87 | 5.07 | 12.7 |
+
+- **Equal depth: level.** Conditional survival by position, DFlash2 d7 `82 79 78 78 80 80 82`, DSpine d7 `82 78 78 80 81 82 82`.
+- **Full block: +17% at window 1024, +23% at window 8192** against DFlash2 d7. The card's agent rows at xhigh: DFlash2 4.00-4.29, DSpine 4.77-5.49 (+15..+31%). Both drafters land in the card's ranges, so the port is not losing acceptance on this evidence (still not a numerical comparison against Tencent's runner).
+- The trained window is worth +5% at depth 15 (survival past position 6 rises 2-5 points); the drafter's lattice sync 34.5 -> 36.1 ms. Not measured at depth 7. The pick's 1024 was fitted to DFlash2.
+- Survival RISES along the block (81 at position 1, 85-88 at positions 10-15): a round that got that far is on predictable text. 5% of depth-15 rounds accept all 15.
+- **The cost.** ms per round from decode seconds / rounds: 163 (DFlash2 d7), 165 (DSpine d7), 400 (DSpine d15), 403 (w8192). Pinned depth 15 is half the speed of pinned depth 7.
+
+Pricing from the per-round accepted counts (the depth-15 runs price every cap), round cost 108 ms at width 4 (the October session's pinned depth 3: 28.5 t/s at 3.07 per round - not re-measured today), 163 at width 8, linear between and beyond; t/s under a PERFECT per-round depth choice (an upper bound for a controller - the Sep/Oct controller realises roughly a fifth of its {3,7} headroom on this session):
+
+| depths | width-16 round | DFlash2 | DSpine w1024 | DSpine w8192 |
+|---|--:|--:|--:|--:|
+| {3,7} | | 32.2 | 31.5 (its d7 run: 32.5) | 32.2 |
+| {3,7,11,15} | 400 ms (today) | | 31.5 | 32.2 |
+| {3,7,11,15} | 273 ms (the width 4..8 slope kept) | | 34.1 | 35.3 (+10%) |
+| {3,7,11,15} | 240 ms | | 35.1 | 36.4 (+13%) |
+| {3,7,11,15} | 200 ms | | 36.3 | 37.9 (+18%) |
+
+The perfect choice sends 11-13% of rounds deep at 273 ms. Fixed deep depths never pay (d15 at 273 ms: 17.4 t/s).
+
+### The defect the replay found: a causal drafter aborted at the first window re-injection (`5a466a314`)
+
+Turn 2 (context 1580 > sink 64 + window 1024): `init: sequence 0 positions are not continuous`, then `GGML_ASSERT(rc == 0 && "DFlash: sink+window re-injection failed")`. `llama_decode` allowed position gaps only for NON-causal embedding batches (`pos_gaps_ok`); DSpine sets causal attention on the drafter context. A DFlash drafter's embedding batches only project and inject K/V, no attention runs, so the gap is harmless either way: `pos_gaps_ok` now also holds for `LLM_ARCH_DFLASH`. The cold prompts (< 1088 tokens) never reached the window; the first run of the smoke prompt list should have included an 8K prompt. After: benchprompt (8297 tokens) ud f16 depth 7 = `9c53aaade052`, the mint's text.
+
 ## Open
 
-1. **The owner's decision: is the wide-verify kernel work (widths 9..16, target <= ~240 ms on ud) wanted on this evidence?** The cold corpus says a few percent at best; an agent session has more of the segments that pay (tool calls and code blocks at 85-95% acceptance). The session corpus replay (`run-session.sh`, arms `d7` and `d15` per drafter) is the measurement that would say, ~1 h per line.
+1. **The owner's decision: is the wide-verify kernel work (widths 9..16, target <= ~270 ms on ud) wanted?** ~~The session corpus replay is the measurement that would say~~ DONE (above): the acceptance is there (+17..23% per round at the full block); the ceiling with tuned kernels and a perfect controller is about +10% on `pilot10`, a real controller less; it needs BOTH the kernels and controller widths past 7. One pass, one session, ud only.
 2. Fidelity against Tencent's runner (above).
-3. `d9006a401` onto prod (a fix for a route no pick runs today, but MTP at depth 8+ produces wrong text without it), and the README's "Depth must stay <= 7" paragraph.
-4. If DSpine stays: the controller's widths and cost table re-priced for it ({3,7} was fitted to DFlash2), a pure-Q4_0 SoA drafter file against the published Q4_K_M (drafter rows at K-quant routes), the bridge's small ops censused and fused, the converter path, the drafter window re-priced at long context (8192 trained against the pick's 1024).
+3. ~~`d9006a401` onto prod~~ DONE 2026-11-11 (`7d72a559c`, full gate both lines + q4 replay gate; prod README 2026-11-11 entry).
+4. If DSpine stays: the controller's widths and cost table re-priced for it ({3,7} was fitted to DFlash2), a pure-Q4_0 SoA drafter file against the published Q4_K_M (drafter rows at K-quant routes), the bridge's small ops censused and fused, the converter path, the drafter window re-priced (8192 as trained: +5% committed per round at depth 15 on the session, +1.6 ms drafter; depth 7 and DFlash2 at 2048 not measured).
