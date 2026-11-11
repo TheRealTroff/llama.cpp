@@ -971,6 +971,12 @@ d=8 drops onto mul_mm and the round cost doubles. dflash clamps itself to 7 via 
 drafter's block size; **MTP does not** - `--spec-draft-n-max 8` is accepted and lands at
 11.9 t/s, slower than not speculating at all (slope-sweep.md).
 
+**2026-11-11: depth 8 and up is also WRONG on prod, not only slow.** With `GGML_SSM_CONV_WB=1` (in both
+picks) the conv-state carry drops every copy and the kernel writes 8, so from draft depth 8 the recurrent
+state past the eighth slot is stale and the text changes (found with the DSpine drafter, block 16; the
+no-speculation text is the reference). Fixed on `exp/dspine` (`d9006a401`), NOT on prod - the owner decides.
+Depth <= 7 is unaffected. Note: `perf/dspine.md` on that branch; the hunt is in the divergence skill.
+
 ### GGML_MV_REPACK is worth +9.3% and ~~is NOT in the pick above~~ (2026-08-23)
 
 > **In the pick since 2026-08-28** (the owner's "pick this for now" with the width-5

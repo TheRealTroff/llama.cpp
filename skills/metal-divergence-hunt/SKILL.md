@@ -178,3 +178,26 @@ block); and the decode-side mv_ext f16y path (widths 2-8) casts the same way, bu
 size gate (`ne00*ne01 >= 16M` elements for q8_0 and the other `is_t4` types, 8M otherwise): antares-1b's 8.4M layer
 matrices stay f32 and decode clean, a 4096x4096 q8_0 amax case fails at widths 2/4/8. Check the gate before calling a
 width safe or unsafe.
+
+## A route no pick ever ran: drop side and absorb side with different caps (2026-11-11, `GGML_SSM_CONV_WB`)
+
+A new drafter (DSpine, block 16) drove the verify width past 8 for the first time and the text changed at every
+draft depth 8..15 on both lines, acceptance erratic, deterministic. Steps 0 and 2 alone named it in ten 20-second
+runs: rerun = same sha; the full pick env stripped = the no-speculation text; strip by group (MM / MV / FA /
+GDN+SSM / rest), then one flag at a time = `GGML_SSM_CONV_WB`. Cause: the copy side skipped every CPY matching the
+conv-carry predicate, the op side absorbed at most 8 (`GGML_METAL_SSM_CONV_WB_MAX`); a conv carries verify rows + 1
+copies, so the ninth slot was never written (fix `d9006a401` on `exp/dspine`: the copy side counts the same way).
+
+- **The reference for a spec defect is the no-speculation text of the same prompt, and "strip everything" is the
+  first trial, before any group.** If the bare env reproduces the reference, the cause is a flag and Step 1 (an
+  anchor build) is not needed.
+- **A fusion that drops nodes on one side and absorbs up to N on the other needs the count on BOTH sides.** The
+  skill's rule for scratch routes ("one function, same shape, alloc and encode") has this sibling: one predicate is
+  not enough when the absorbing side has a cap. Grep the other absorbers for a `< MAX` in the op-side loop that the
+  drop side does not repeat before trusting a width the mints never ran.
+- **Any width, depth or slot count above what the mint exercises is unverified, not just slow.** README's "Depth
+  must stay <= 7" recorded the cost and missed that the output was wrong. When a new model or flag lifts a clamp,
+  the first run is a sha ladder against the no-speculation text across the newly reachable range.
+- A single-request harness for this kind of ladder (one server, one prompt, f16 KV, `UNSET_ENV` / `NOENV`, depth 0 =
+  no speculation) is ~40 lines over `pick.sh`; `run-prod-pick.sh` prefills the 8K benchprompt per arm, which is a
+  minute per trial where 15 seconds do.
