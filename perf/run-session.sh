@@ -25,7 +25,7 @@ start_server() {  # start_server <arm> <label>
   local arm=$1 label=$2 spec
   case "$arm" in
     ev)     export PICK_SPEC_EV=1 ;;
-    d[1-7]|nospec) export PICK_SPEC_EV=0 ;;
+    d[1-9]|d1[0-5]|nospec) export PICK_SPEC_EV=0 ;;
     *) echo "unknown arm $arm"; exit 1 ;;
   esac
   pick_env "$LINE" "$KV"; pick_args "$LINE" "$KV"

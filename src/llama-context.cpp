@@ -2227,7 +2227,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
     }
 
-    const bool pos_gaps_ok = !cparams.causal_attn && batch_inp.token == nullptr;
+    // a DFlash drafter's embedding batches are KV injections of target features (sink + window re-injection
+    // has a position gap); a causal draft block (DSpine) does not change that
+    const bool pos_gaps_ok = batch_inp.token == nullptr && (!cparams.causal_attn || model.arch == LLM_ARCH_DFLASH);
 
     if (!balloc->init(batch_inp, vocab, memory.get(), n_embd, n_seq_max, output_all, pos_gaps_ok)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
