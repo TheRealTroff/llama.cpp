@@ -112,6 +112,35 @@ Pricing from the per-round accepted counts (the depth-15 runs price every cap), 
 
 The perfect choice sends 11-13% of rounds deep at 273 ms. Fixed deep depths never pay (d15 at 273 ms: 17.4 t/s).
 
+### Later the same evening: the window at depth 7, and the 16-column tile that already exists
+
+**DSpine d7 with `LLAMA_DRAFT_WINDOW=8192`** (owner: "Is there any reason to think dspine at d7 with 8192 window would do better?"; TAG `dspine-sess-nov11c-ud-dspine-w8192`, same replay, one pass):
+
+| arm | thinking | prose | code | tool calls | all | t/s | survival by position | drafter sync |
+|---|--:|--:|--:|--:|--:|--:|---|--:|
+| DFlash2 d7 | 3.95 | 3.94 | 7.12 | 4.36 | 4.12 | 25.6 | 82 79 78 78 80 80 82 | 13.7 ms |
+| DSpine d7, window 1024 | 3.95 | 4.08 | 6.70 | 4.64 | 4.19 | 25.6 | 82 78 78 80 81 82 82 | 15.4 ms |
+| DSpine d7, window 8192 | 4.23 | 4.24 | 7.05 | 4.94 | 4.44 | 26.5 | 83 80 81 82 84 85 87 | 16.4 ms |
+
++6% committed per round over window 1024 (the cap-7 cut of the depth-15 pair predicted +2.7%), +8% over DFlash2, +3.4% t/s over DFlash2 at pinned depth 7 with today's kernels. The round is ~7 ms longer than DFlash2's (168 vs 161 ms from decode s / rounds); 2.7 ms is the drafter, the rest not attributed. The published drafter is a mixed K-quant against DFlash2's pure Q4_0 SoA file. Not a comparison against the pick (the controller).
+
+**Widths 9..16 have a tuned matmul kernel on q4 - I had this wrong above ("no tuned kernels", "everything lands on the prefill tiles").** `GGML_MM_SKINNY_N16=1` (prod, default off, `parallel-streams.md` 2026-09-04: built for 4+ slots) routes 9..16 columns of `Q4_0_SOA` weights to a fused 16-column skinny tile. Under DFlash2 a single stream never passed 8 columns; DSpine is its first single-stream consumer. q4, f16 KV, `prime.txt`, 300 tokens, DSpine (scratch runs `n16-q4-*`):
+
+| arm | ms / round | `dec_syn_tg` | committed / round | t/s | sha |
+|---|--:|--:|--:|--:|---|
+| no speculation | 64.3 | 63.4 | 1.00 | 15.5 | `8ce1773bc9df` |
+| d7 | 115.8 | 96.6 | 5.26 | 45.3 | `8ce1773bc9df` |
+| d15, generic route | 293.1 | 271.9 | 6.52 | 22.2 | `cd03f16041a8` |
+| d15, `GGML_MM_SKINNY_N16=1` | 186.9 | 157.8 | 6.52 | 34.8 | `8ce1773bc9df` |
+| d11, `GGML_MM_SKINNY_N16=1` | 177.7 | 149.5 | 5.88 | 33.0 | `8ce1773bc9df` |
+
+- The wide round is **1.61x the width-8 round** with the tile (2.5x without). It is flat over 9..16 columns, so the depths that make sense are 7 and 15, nothing between.
+- Pinned depth 15 still loses to pinned depth 7 (34.8 vs 45.3 on this prompt): the deep round has to be a per-round choice.
+- Applying 1.61x to the ud session's acceptance (a proxy: the tile is q4-only, the acceptance is ud's): perfect per-round choice over {3,7,15} = 35.1 t/s with window 8192 against DFlash2's 32.2 over {3,7} (+9%), deep on 10% of rounds; 34.1 (+6%) with window 1024.
+- On q4 the generic route at width 16 left the reference text (`cd03f16041a8`): the fork token's top two are 0.19 log-prob apart ('.' -0.604, ',' -0.798) and widths 9..16 run the prefill-class kernels there (the q4 line's half-accumulate class). Consistent with that class, not proven to be it. With the tile the text is the reference at d11 and d15.
+- ud has no 16-column tile: its skinny kernel is the generic-format one, capped at 8 columns.
+- Registers: the notes' register walls are at widths 6..8 for the register-tile kernels (`ext-at-width7-refuted.md`: 32 accumulators at 8 columns spill, 1.63x worse than skinny; `decode-width-frontier.md`: scalar width 6, 22% stall) and for taller FA tiles (`fa-w8-gqa-tile.md` Form B). The 16-column skinny tile was read as issue-bound, not register-bound.
+
 ### The defect the replay found: a causal drafter aborted at the first window re-injection (`5a466a314`)
 
 Turn 2 (context 1580 > sink 64 + window 1024): `init: sequence 0 positions are not continuous`, then `GGML_ASSERT(rc == 0 && "DFlash: sink+window re-injection failed")`. `llama_decode` allowed position gaps only for NON-causal embedding batches (`pos_gaps_ok`); DSpine sets causal attention on the drafter context. A DFlash drafter's embedding batches only project and inject K/V, no attention runs, so the gap is harmless either way: `pos_gaps_ok` now also holds for `LLM_ARCH_DFLASH`. The cold prompts (< 1088 tokens) never reached the window; the first run of the smoke prompt list should have included an 8K prompt. After: benchprompt (8297 tokens) ud f16 depth 7 = `9c53aaade052`, the mint's text.
