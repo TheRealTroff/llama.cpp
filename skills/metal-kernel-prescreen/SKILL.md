@@ -785,6 +785,13 @@ A matmul that runs alone in its concurrency group pays a fixed part per dispatch
    floor (7e-6 / 1.3e-5 mean here). The text forks, so a recorded pick trace cannot pair it (the replay runs 0 desync on a
    different text); controller arms fork run to run. Speed evidence = the pinned-width round, the controller's own per-width
    cost line (`spec-ev: ... cost [..]`: only the routed widths move), and the arms whose text happens to hold.
+   **The pairwise number is the size of the move, not its sign - run the paired bf16 step before reporting, not when asked.**
+   Both arms' logits written with `--kl-divergence-base` at the routed width (24 chunks, to match the reference), then
+   `perf/kld-fisher.py bf16.dat unsplit.dat split.dat` and the per-position difference (mean with its sem, the same without
+   the worst chunk, the sign split, top-token discordants). ~45 min for both lines; here +1.8e-5 +- 2.1e-5 (q4) and +6.1e-5 +-
+   7.5e-5 (ud, one position of chunk 6 = the whole mean; -1.3e-5 without it) = indistinguishable. "Neither summation order is
+   the more exact one" is an argument; the first report carried it in place of this run. An independent perturbation of
+   pairwise size e raises the expected distance from a third point by e's own KL, so a tilt of that size is not a sign either.
 6. **Scale the round gain by the share of rounds that run the routed widths.** -3..-4% of the width-8 round was +0.8..0.9% at
    the picks on the standard prompt (wide rounds 18-26% of round time) and ~0.3% on a prompt where the controller rarely
    goes wide. Read `k hist` and the cost line before quoting a pick-level number for any width-6..8 lever.

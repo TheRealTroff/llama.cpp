@@ -128,8 +128,9 @@ Base = the unsplit tile at width 8; each arm is the same file and env plus `GGML
 | KS = 4 | 8e-6 +- 4e-6 | 0 | 4.4e-5 | 8.1e-4 | 0.039 | 99.959 +- 0.018% | 0.079% |
 
 The size of the decode-kernel moves already in the picks (`q4-decode-kld.md`: the width-4/5 half-product kernels 5e-6 / 8e-6
-pairwise; the ud generic tile `GGML_MM_SKINNY_GEN` 2.5e-5 / 99.910%). A summation-order change, not an accuracy change:
-neither order is the more exact one. The 300-token pinned-width-8 text changes (`86213d038a29` -> `f07b0f8c58e6`).
+pairwise; the ud generic tile `GGML_MM_SKINNY_GEN` 2.5e-5 / 99.910%). A summation-order change. ~~Not an accuracy change:
+neither order is the more exact one.~~ (That sentence was an argument, not a measurement - the owner asked 2026-11-11; the
+paired run against the trained model is section 9: indistinguishable on both lines.) The 300-token pinned-width-8 text changes (`86213d038a29` -> `f07b0f8c58e6`).
 
 ## 6. The ud line: mode 2 on the generic tile (`kernel_mul_mm_skinny_t`, the slice as a grid coordinate under `FC_mul_mm_sk_ks_v`)
 
@@ -231,7 +232,7 @@ kernel's. An adoption would re-mint those arms as a new lineage.
 - **At the picks: +0.8..0.9% on the standard prompt** (wide rounds are 18-26% of round time there), ~0.3% on a prompt where
   the controller rarely goes wide. The half-B lever of 2026-11-01 went from +3.3% to +1.0-1.6% the same way.
 - **The price: a new sha lineage on both lines** (decode KLD 7e-6 / 99.98% on q4, 1.3e-5 / 99.97% on ud - inside what the
-  picks already carry, and neither summation order is the more exact one), a re-mint, and `KS` x 160 KB of scratch per routed op.
+  picks already carry; against the bf16 model as trained the two arms are indistinguishable, section 9), a re-mint, and `KS` x 160 KB of scratch per routed op.
 
 Forecast 6 ledger: mode 2 isolated 2 of 6 in band (every miss the kernel better than forecast: the combine was charged 10 us
 and costs 0-4); mode 1 4 of 6, but both rows named to separate the readings (KS = 4) fell on the reading I bet against; in-graph `ffn_down` held, out projection missed (54-67% of
@@ -241,8 +242,57 @@ Open, if this is taken further: (a) the route misses q6_K out (9 calls), iq4_nl 
 (b) folding the combine into the residual ADD that consumes both rows (an own group of 10.2 us today) - the anchor says
 there is little left to fold; (c) the gate + up groups with an iq4_xs row read +7..+11 us under KS on ud, cause not measured.
 
+## 9. Against the trained model: the paired bf16 run (2026-11-11, `kvquant-experiments/results/splitk-nov10/bf16pair`, build `adb7bf1a1`)
+
+The owner, 2026-11-11: "Did you run KLD against the f16 (bf16?) logits?" No - sections 5 and 6 are pairwise (the unsplit
+kernel as the base), which prices the size of the move and not its sign. This is step 3 of the method
+(`w6-verify-cliff.md`, "The paired run against the trained model"): both arms' width-8 decode logits (`-b 8 -ub 8`, f16
+cache, the line's pick env, 24 chunks) written with `--kl-divergence-base`, then `perf/kld-fisher.py bf16.dat unsplit.dat
+ks8.dat` over the same 24,552 positions against the Spark bf16 reference (`kld-base-kld-bf16ref-sep08.dat`, sha256 checked
+after the copy from the share). Harness: `splitk_bf16pair.sh` + `splitk_paired.py` (session scratchpad; the recipe is these
+three commands).
+
+| arm vs bf16 | mean KLD | median | 99.9% | max | same top | PPL |
+|---|---:|---:|---:|---:|---:|---:|
+| q4 unsplit | 0.050221 | 0.020556 | 4.0414 | 13.56 | 90.710% | 6.3047 |
+| q4 KS = 8 | 0.050239 | 0.020558 | 4.0413 | 13.54 | 90.714% | 6.3049 |
+| ud unsplit | 0.010893 | 0.002630 | 0.7987 | 13.27 | 96.579% | 6.1283 |
+| ud KS = 8 | 0.010954 | 0.002637 | 0.7946 | 13.06 | 96.583% | 6.1284 |
+
+Paired per position, KL(bf16 || KS 8) - KL(bf16 || unsplit):
+
+| | mean +- sem (positions) | sem over the 24 chunks | median | without chunk 6 | split the further arm | chunks further | top-token discordants (unsplit right / split right) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| q4 | +1.8e-5 +- 2.1e-5 | 0.9e-5 | +5e-8 | +1.1e-5 +- 1.2e-5 | 50.98% | 18 of 24 | 2 / 3 |
+| ud | +6.1e-5 +- 7.5e-5 | 7.4e-5 | -1e-8 | -1.3e-5 +- 0.9e-5 | 49.43% | 11 of 24 | 4 / 5 |
+
+- **Indistinguishable on both lines.** The paired means are inside one standard error of zero by position; the Fisher
+  correlation of the two arms' deviations from bf16 is 1.000 (pooled and median) - against the trained model they are the
+  same kernel, both carrying the weights' own distance (0.050 on q4, 0.011 on ud), with the split riding on top at 1/2800
+  (q4) of it.
+- **ud's mean is one position.** Position 6378 (chunk 6, a position where both arms already name the wrong token,
+  62213 against bf16's 25328) reads 3.34 -> 5.12 nats: +1.785 / 24,552 = +7.3e-5, more than the whole +6.1e-5. Without chunk 6
+  the ud difference is -1.3e-5 +- 0.9e-5 (the split nominally the closer arm). Chunk 6 is where the quantized model is
+  already wrong (the same chunk as in the 2026-09-16 run); the kernel-level noise decides how wrong.
+- **q4 has a faint tilt toward "further"** - 18 of 24 chunks, 50.98% of positions (z = +3.1 if positions were
+  independent; they are not, a perturbation cascades through the teacher-forced cache). Its size, +1.8e-5, is what an
+  independent perturbation costs by construction: adding a deviation of pairwise size e to an arm at distance a from a third
+  point raises the expected distance by e's own KL (5e-6 pairwise here) whichever arm is called the base, so this is the
+  perturbation's size again and not evidence that the long chain is the more exact order. ud does not show it (49.43%).
+- **Top token:** the arms disagree at 7 (q4) and 9 (ud) of 24,552 positions; where exactly one is right, the split wins 3 to
+  2 and 5 to 4. Same top against bf16 moves +0.004 pt on both lines.
+- Route check from the same files (the unsplit file as base, the script's own reader): q4 5e-6 mean / 99.971% same top, ud
+  7e-6 / 99.963% - the 12-chunk tool numbers of sections 5 and 6 again. The ud unsplit arm reproduces the 2026-09-16 pick
+  row at width 6 (0.010904 / 96.583%).
+
+**Reading for the decision:** the split is a change of 5e-6..1.3e-5 pairwise with no measurable sign against the model as
+trained. The lineage cost (texts fork, the wide-round arms re-mint) stands; an accuracy cost does not.
+
 ## Log
 
 - 2026-11-10: opened; forecast 6 frozen (27e55f9c8); both layouts built on the q4_0 SoA tile (52c9deeb7), mode 1 refuted,
   mode 2 = the stand-in; route gated to the rows that run alone; ud port on the generic tile; in-graph, KLD and controller
   config on both lines (2cac9acd5 + this commit). Not merged; the owner decides.
+- 2026-11-11: the paired run against the bf16 as-trained reference (section 9), after the owner asked whether the KLD was
+  against the trained model: it was not; now it is - indistinguishable on both lines. The "neither order is the more exact
+  one" sentences struck.
