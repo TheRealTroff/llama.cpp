@@ -158,6 +158,36 @@ The perfect choice sends 11-13% of rounds deep at 273 ms. Fixed deep depths neve
 
 **The window's per-request rebuild.** Each request starts by clearing the drafter cache and re-injecting sink + window from the feature ring (`begin()` resets `windowed`, the next `apply_window()` rebuilds). Timed from the log timestamps of the pinned depth-7 session runs: 0.065 s per rebuild at window 1024 (35 per session, 2.3 s, both drafters), **0.52 s at window 8192** (28, 14.5 s = 2.4% of the decode time). It is inside every window-8192 number above. The ring holds raw features, 25600 floats a row: ~845 MB per slot at 8192 against ~110 MB (arithmetic, RSS not checked). Why it exists: the KV cache frees cells without moving anything and attention spans up to the highest used cell; a request's new prompt rows are appended past the end BEFORE the old ones are evicted. Fix written on `exp/drafter-evict-first` (off prod, `LLAMA_DRAFT_EVICT_FIRST=1`, default off): evict before each injection, so the new rows take the freed cells. Not built or tested as of this entry.
 
+### Item 3: a deep tier in the controller, q4 with the 16-column tile - built, does NOT pay (2026-11-12 small hours)
+
+Code: `exp/dspine-ev15` (`d0362fae6`, worktree `~/play/llama.cpp-dspine-ev15`): `LLAMA_SPEC_EV` gets a third block size (the full block is drafted only after a round that verified >= `LLAMA_SPEC_EV_BBIG`=7 and accepted all of it), an 8+ calibration group, a 1.6x cost seed past depth 7. Inert with `--spec-draft-n-max <= 7`: control arm on that binary 34.97 t/s against 34.99 / 35.15 on the old one. Config: `PICK_DEPTH_EV=15 LLAMA_SPEC_EV_WIDTHS=3,7,15 GGML_MM_SKINNY_N16=1 LLAMA_DRAFT_WINDOW=8192`.
+
+**Live, q4, `pilot10`, one pass each (TAGs `dspine-ev15-nov12-q4-{ctl,deep}-p1`; the repeat was stopped): {3,7} 34.97 t/s, {3,7,15} 33.65 t/s = -3.8%.** Thinking 31.6 -> 30.2, prose 34.4 -> 32.9, tool calls 55.2 -> 53.7, code 50.7 -> 57.9 (+14%). Picks (block, verify): (15,15) 176, (15,7) 293, (15,3) 178 - 647 deep drafts for 176 deep verifies. Learned costs: 102 / 144 ms at depth 3 / 7 without the tier, 106 / 154 / 247 with it (a deep draft is ~+9 ms on whatever it precedes).
+
+The flag is not the cost: `GGML_MM_SKINNY_N16=1` at pinned depth 3 and 7 = 43.0 / 49.1 t/s against 43.3 / 48.4 without (same accepted counts, same text).
+
+**Why, from the trace.** `dspine-calib-nov11-q4` = pinned depth 15 with the tile and `DFLASH_CONF_LOG=1`, 3189 rounds: 228 ms per round (width 8: 144, ratio 1.58), 4.97 committed per round, **all 15 accepted in 5.9% of rounds, 7 or more in 21.7%**. A wide round has to keep about 11 of 15 to beat a width-8 round. The drafter's confidence is honest and holds at depth - acceptance given the prefix was accepted:
+
+| confidence | position 1 | 2-3 | 4-7 | 8-15 |
+|---|--:|--:|--:|--:|
+| >= .999 | 1.00 | 1.00 | 0.99 | 0.99 |
+| .99-.999 | 0.97 | 0.96 | 0.95 | 0.95 |
+| .9-.99 | 0.93 | 0.84 | 0.85 | 0.83 |
+| .7-.9 | 0.80 | 0.65 | 0.64 | 0.61 |
+| .5-.7 | 0.64 | 0.51 | 0.46 | 0.46 |
+
+(the number at position i is conditional on the drafter's own choice at i-1: one exact step through the lattice row, the earlier positions only through predicted codes; in the rounds that matter the chosen prefix IS the accepted prefix.) but the product of eight more of them is rarely high enough.
+
+**Priced offline** (`perf/spec-ev-sim.py` on that trace: the controller's rule replayed with its online calibration; round boundaries are the trace's, so only differences between rules mean anything - it reads today's rule at 31.6-31.8 t/s where live is 35.0). Gain of {3,7,15} over {3,7}:
+
+| width-16 round | 247 ms (learned live) | 228 (pinned run) | 210 | 190 | 170 | 150 (= width 8) |
+|---|--:|--:|--:|--:|--:|--:|
+| deep block after a full 7 | +1.4% | +2.1% | +3.0% | +3.9% | +5.0% | +6.4% |
+
+Stricter triggers (two or three full rounds in a row, a confidence floor on the previous round) are all worse than the plain one: they save wasted drafts and lose more deep rounds. A margin on the deep score kills the tier. Finer confidence bins do nothing for {3,7} (+0.1-0.2%). The seed of the 8+ group matters: with the 4-7 seed copied (top bin .86) a fresh request never verifies deep, never relearns, and only pays for the drafts (-1.4%); the fitted seed (top bin .94) is in the commit. Perfect per-round choice on this trace: {3,7} +11% over today's rule, {3,7,15} +21%.
+
+**Reading.** The offline model is about five points kinder than the live run (+1.4% against -3.8%), and even a wide round as cheap as a width-8 round reads only +6% offline. The ceiling I quoted earlier (+9% for a perfect choice) is not reachable from the confidence signal: on agent text the long runs are too rare. **Parked: no deep tier, and no reason on this evidence to build a 16-column kernel for ud.** What could reopen it: a workload dominated by code blocks or boilerplate (code was +14% here, JSON committed 13 per round on the cold prompt).
+
 ### The defect the replay found: a causal drafter aborted at the first window re-injection (`5a466a314`)
 
 Turn 2 (context 1580 > sink 64 + window 1024): `init: sequence 0 positions are not continuous`, then `GGML_ASSERT(rc == 0 && "DFlash: sink+window re-injection failed")`. `llama_decode` allowed position gaps only for NON-causal embedding batches (`pos_gaps_ok`); DSpine sets causal attention on the drafter context. A DFlash drafter's embedding batches only project and inject K/V, no attention runs, so the gap is harmless either way: `pos_gaps_ok` now also holds for `LLM_ARCH_DFLASH`. The cold prompts (< 1088 tokens) never reached the window; the first run of the smoke prompt list should have included an 8K prompt. After: benchprompt (8297 tokens) ud f16 depth 7 = `9c53aaade052`, the mint's text.
