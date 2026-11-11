@@ -285,6 +285,17 @@ Paired per position, KL(bf16 || KS 8) - KL(bf16 || unsplit):
   7e-6 / 99.963% - the 12-chunk tool numbers of sections 5 and 6 again. The ud unsplit arm reproduces the 2026-09-16 pick
   row at width 6 (0.010904 / 96.583%).
 
+- **The angle, measured (owner: "the dimensionality makes it unlikely to be much of either"?).** With a = the unsplit arm's
+  deviation from bf16 and e = split - unsplit, both under bf16's distribution (from the saved rows: Var_e = Var_x + Var_y -
+  2 Cov, Cov(a,e) = Cov - Var_x), the paired difference is Cov(a,e) + 1/2 Var_e. |e| / |a| is 0.4% (q4) / 1.0% (ud) at the
+  median position, so full alignment at every position would move the distance by under 1% / 2% either way. The mean
+  cos(a,e) is +0.007 +- 0.003 (q4) and -0.010 +- 0.003 (ud): no direction. Per position the cosine is NOT small - rms 0.46,
+  |cos| > 0.5 at 31% of positions, an effective dimension of ~5 (the Fisher metric sees the few tokens that carry mass, not
+  the 248K vocabulary) - so the cancellation happens over positions, not inside one, and the sample mean carries the
+  heavy tail: the top 1% of positions hold 75% (q4) / 95% (ud) of sum Var_e; without them the paired mean is -1e-6 +- 8e-6
+  (q4) / +7e-6 +- 1.3e-5 (ud). The prior fails only for a perturbation with a direction (a bias, a truncation, a kernel
+  whose own error is part of a); that is what the paired run can catch, and for a summation order it found none.
+
 **Reading for the decision:** the split is a change of 5e-6..1.3e-5 pairwise with no measurable sign against the model as
 trained. The lineage cost (texts fork, the wide-round arms re-mint) stands; an accuracy cost does not.
 
