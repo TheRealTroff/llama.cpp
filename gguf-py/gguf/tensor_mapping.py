@@ -1381,6 +1381,30 @@ class TensorNameMap:
             "model.candidate_selector.hidden_projection",
         ),
 
+        MODEL_TENSOR.DSPINE_CODEBOOK: (
+            "model.selected_prefix_bridge.codebook",
+        ),
+
+        MODEL_TENSOR.DSPINE_GATE: (
+            "model.selected_prefix_bridge.gate",
+        ),
+
+        MODEL_TENSOR.DSPINE_PRED_GATE: (
+            "model.selected_prefix_bridge.predecessor_gate",
+        ),
+
+        MODEL_TENSOR.DSPINE_PREV: (
+            "model.selected_prefix_bridge.prev",
+        ),
+
+        MODEL_TENSOR.DSPINE_READ: (
+            "model.layers.{bid}.selected_prefix_bridge.read", # split from read_weight + early_read_weights
+        ),
+
+        MODEL_TENSOR.DSPINE_WRITE: (
+            "model.layers.{bid}.selected_prefix_bridge.write", # split from feature_write_weights
+        ),
+
         MODEL_TENSOR.CLS: (
             "classifier",       # jina
             "classifier.dense", # roberta

@@ -1351,9 +1351,18 @@ struct llama_model_dflash : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    // DSpine: state of the last bridge write, read again by the lattice
+    struct dspine_state {
+        ggml_tensor * q     = nullptr; // [rank, n_pos*n_blocks] gate projection of each draft row's own code, no bias
+        ggml_tensor * msg   = nullptr; // [rank, n_pos*n_blocks] message built from the predicted sender codes
+        ggml_tensor * sumsq = nullptr; // [1, n_tokens] squared norm of the hidden state before the write
+        ggml_tensor * out   = nullptr; // [n_embd, n_tokens] hidden state after the write
+    };
+
     template <bool is_enc>
     struct graph : public llm_graph_context {
         const llama_model & model;
+        dspine_state dspine;
 
         graph(const llama_model & model, const llm_graph_params & params);
 
