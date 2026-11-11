@@ -1,0 +1,89 @@
+# DSpine drafter (tencent/Qwen3.8-27B-DSpine-b16) on the fork (2026-11-11, owner: "I would like to try this ... I would rather you wrote the new code")
+
+Status: **PORTED on `exp/dspine` (worktree `~/play/llama.cpp-dspine`), runs on both lines, output = the no-speculation text at every depth 1..15. First acceptance numbers are in (eight cold prompts, one run): at equal depth DSpine sits a few percent UNDER DFlash2, its gain is the block past 7, and that block is not worth its round today (width 9..16 costs a flat ~300 ms against 144 ms at width 8). A prod defect found on the way is fixed on this branch (`d9006a401`, below) and is the owner's to pick onto prod. Nothing merged. Open items at the end.**
+
+## What DSpine is, in the terms of this tree
+
+Same target, same drafter skeleton as DFlash2 (5 layers, n_embd 5120, the target's embeddings and head, target features from 5 layers through `fc`), with these differences:
+
+| | DFlash2 (the pick's drafter) | DSpine b16 |
+|---|---|---|
+| block | 8 (draft depth <= 7) | 16 (draft depth <= 15) |
+| attention inside the block | non-causal | causal (`dflash.attention.causal = true`) |
+| window | 2048 | 8192 |
+| target layers (GGUF ids) | 6, 20, 34, 48, 62 | 2, 17, 32, 47, 62 |
+| position coupling | grouped conv in every layer + rank-256 selector lattice | code bridge after every layer + serial refinement of the last write |
+| extra weights | conv proj, selector tables | codebook [1024, vocab], read [5120 -> 1024] and write [512 -> 5120] per layer, three 1024 -> 512 gates |
+
+The code bridge, after layer l (so nobody needs to re-read Tencent's source): every row reads a unit code `c = sqrt(1024) * normalize(read_l * x / rms(x))`; the anchor row uses `sqrt(1024) * codebook[token]` instead; draft row t gets `msg(t) = sigmoid(Wg c(t) + Wp c(t-1) + b) * Wv c(t-1)` and `x(t) += rms(x(t)) * write_l * msg(t)`. The serial refinement redoes the LAST layer's write of row t with the exact code of each top-16 candidate of row t-1 (codebook row instead of the predicted code) and scores the top-16 candidates of row t: the same `[cand (16), scores (16 x 16, predecessor-major)]` lattice DFlash2 hands to `common/speculative.cpp`, so the consumer, the confidence signal and the controller plumbing are unchanged.
+
+## What was built (`8e2f538e2` + the kill switches after it)
+
+- `src/models/dflash.cpp`: loader (`dspine_*` tensors, names as in the published GGUF), `build_dspine_write` (per layer), `build_dspine_lattice` (in `build_post_sampling`, where the DFlash2 lattice lives).
+- `common/speculative.cpp`: the drafter context takes `dflash.attention.causal` from the GGUF (it was hard-coded non-causal). `DFLASH_CAUSAL=0|1` overrides for an A/B.
+- **The folded lattice.** The straightforward form gathers rows of the target's output head (`get_rows`), which the pick files cannot do (the heads are `Q4_0_SOA` / `Q6_K_SOA`). The refined state is linear in the message, so `score(k | j) = logit(k) + (rms_pre / rms_out) * T[k] . (msg(j) - msg_predicted)` with `T = head * diag(output_norm) * write_last`, a [512, vocab] F16 table. `tools/dspine-fold` (`llama-dspine-fold <target.gguf> <draft.gguf> <out.gguf>`) computes T from one target file's head and appends it as `dspine_head_write.weight` (6.5 s, +254 MB). The loader refuses a DSpine file without it. Per round this is rank-512 dot products on 16 x n_pos rows instead of a 512 -> 5120 write + norm + head gather on them. Approximation: the change of the output-norm denominator between candidates' predecessors is dropped (the argmax per predecessor is exact, the confidence is off by that ratio; Tencent's own confidence uses the pre-write rms, the same class).
+- No left pad (prod's Metal PAD rejects it, each would be a CPU round trip per layer): fill + concat, the form `build_dflash2_conv` already uses.
+- `perf/pick.sh`: `PICK_DRAFTER` can be overridden (a drafter experiment, never a pick measurement).
+- Kill switches: `LLAMA_DSPINE_WRITE=0` (no bridge writes), `LLAMA_DSPINE_REFINE=0` (lattice = first-pass logits).
+- NOT ported: the HF -> GGUF converter path (`conversion/qwen.py`). The published GGUF (aj9o9, Q4_K_M with the bridge projections kept BF16) loads as is after the fold; a pure-Q4_0 SoA drafter file needs the converter or a requant from the published BF16.
+
+Files: `~/play/Qwen3.8-27B-DSpine-b16-Q4_K_M.gguf` (published, 1.26 GB), `~/play/Qwen3.8-27B-DSpine-b16-Q4_K_M-FOLD-UD.gguf` (+ the table from the ud file's Q6_K head; used on both lines here - a drafter only proposes).
+
+## The defect it exposed: `GGML_SSM_CONV_WB=1` loses recurrent state from draft depth 8 (`d9006a401`)
+
+First depth-15 run: the text changed ("check for each prime number less than 100" in a docstring), a different sha at every depth 8..15 on both lines, acceptance erratic (ud depth 9: 32%). Deterministic (rerun = same sha). The hunt, per the divergence skill: no pick env = the reference text; strip by group (MM / MV / FA / GDN+SSM / rest) = the GDN+SSM group; one at a time = `GGML_SSM_CONV_WB`. Ten 20-second runs.
+
+Cause: the copy side skips every CPY that matches the conv-carry predicate (it allows conv widths up to 16); the op side absorbs at most `GGML_METAL_SSM_CONV_WB_MAX = 8`. A conv carries one copy per verify row + 1, so 9+ from depth 8: the slots past the eighth were never written (and the fused cat form declines above 8 copies, which is what sends depth 8+ to this path). DFlash2 clamps the depth to 7, so no mint could see it; MTP at `--spec-draft-n-max 8` and up had it too (README "Depth must stay <= 7" recorded only the cost). Fix: the copy side drops a copy only when it is one of the 8 nearest to the conv - the set the op side takes; the rest stay plain copies. Depth <= 7 is untouched by construction. After: ud depth 9/12/15 and q4 depth 8/15 = the no-speculation sha.
+
+## Acceptance against DFlash2 (ud, Turbo4, the eight cold prompts of `run-depth-corpus.sh`, 300 tokens, thinking off, controller off, ONE run per point; TAGs `dspine-acc-nov11-ud-{dflash2,dspine}`)
+
+Committed tokens per round (accepted + 1):
+
+| prompt | DFlash2 d3 | DSpine d3 | DFlash2 d7 | DSpine d7 | DSpine d15 |
+|---|--:|--:|--:|--:|--:|
+| 01-code-explain | 3.00 | 3.03 | 4.17 | 3.70 | 4.05 |
+| 02-prose-creative | 2.40 | 2.14 | 2.46 | 2.31 | 2.31 |
+| 03-chat-support (15 rounds) | 2.53 | 2.15 | 2.87 | 2.53 | 2.53 |
+| 04-math-derivation | 3.66 | 3.49 | 5.66 | 5.17 | 7.14 |
+| 05-json-boilerplate | 3.90 | 3.85 | 7.50 | 7.50 | 13.04 |
+| 06-algorithms | 3.23 | 3.16 | 4.55 | 4.17 | 4.76 |
+| 07-shell-script | 3.30 | 3.23 | 4.29 | 4.62 | 5.17 |
+| 08-story | 2.14 | 1.88 | 2.27 | 1.92 | 1.92 |
+
+- **At equal depth DSpine is under DFlash2 on 7 of 8 prompts at depth 7 (-0..-15%) and 7 of 8 at depth 3.** Position 1 survives about equally; the gap opens at position 2.
+- **Past depth 7 it gains only where survival stays high**: JSON 7.5 -> 13.0, math 5.2 -> 7.1; prose, chat and story gain nothing.
+- Consistent with the model card, which compares DSpine at block 16 against DFlash2 at block 8: GSM8K 7.20 vs 5.69 there, 7.14 vs 5.66 on the math prompt here. The card never claims equal-depth parity.
+- Every depth-7 and depth-15 text equals DFlash2's depth-7 text (same sha, all eight prompts). The depth-3 shas differ between the drafters on four prompts, as DFlash2's own depth-3 and depth-7 shas do: the width-4 numerics class with different round boundaries, not a DSpine property. Not chased.
+
+Is the gap the port or the model? Kill-switch arms, depth 7, four prompts (TAGs `dspine-abl-nov11-*`), committed per round:
+
+| prompt | full | no refinement | no bridge write | non-causal | no drafter window |
+|---|--:|--:|--:|--:|--:|
+| 01-code-explain | 3.70 | 3.57 | 2.08 | 3.57 | 3.70 |
+| 04-math-derivation | 5.17 | 5.17 | 2.56 | 5.17 | 5.17 |
+| 06-algorithms | 4.17 | 4.00 | 2.19 | 4.23 | 4.17 |
+| 07-shell-script | 4.62 | 4.35 | 2.27 | 4.62 | 4.62 |
+
+The bridge carries the model (without it 2.1-2.6), the refinement adds 0-6%, the causal mask and the pick's `LLAMA_DRAFT_WINDOW=1024` are neutral at these context lengths. Every piece pulls the right way and the full-block math number matches the card. **What this does not prove**: that the port is numerically the reference. That check is Tencent's own runner (`dspine_mlx/` in github.com/Tencent/DSpine) on the same prompts - it needs a 15 GB MLX target download, not done.
+
+## Cost: the drafter, and the round past width 8
+
+- Drafter (lattice sync, the drafter's GPU wait): depth 3 10.8 ms (DFlash2 10.4), depth 7 15.3 ms (13.7), depth 15 34.3 ms. The bridge adds ~25 small dispatches per layer; unfused, uncensused.
+- Round, ud Turbo4, short context: depth 3 95.5 ms, depth 7 144 ms (both drafters), **depth 9 / 12 / 15: 327 / 340 / 344 ms** (f16 KV smoke; `dec_syn_tg` 299 / 299 / 301 ms against 121 ms at depth 7). Width 9..16 is one flat cost: the skinny routes stop at `ne11 <= 8` and everything lands on the prefill tiles.
+
+What tuned wide kernels would have to deliver, from the per-round accepted counts (`.rounds` files; DSpine's draft at depth k is the prefix of its depth-15 draft - causal block, serial chain - so the depth-15 run prices every cap). t/s as best fixed depth / per-round oracle, round cost linear between the measured depth 3 and 7:
+
+| | DFlash2, cap 7 | DSpine, cap 7 | DSpine, cap 15, round cost today | DSpine, cap 15, the width 4..8 slope kept (241 ms at width 16) |
+|---|--:|--:|--:|--:|
+| mean of the eight prompts | 34.3 / 41.1 | 32.2 / 39.2 | 32.2 / 39.2 | 32.9 / 42.4 |
+| 05-json-boilerplate | 53.9 / 55.0 | 52.6 / 54.3 | 52.6 / 54.3 | 58.1 / 64.4 |
+| 04-math-derivation | 40.6 / 49.3 | 37.2 / 47.2 | 37.2 / 47.2 | 37.2 / 53.9 |
+
+This is arithmetic on measured components, not a measurement. Reading: with today's kernels DSpine is -5..-6% against DFlash2 and the deep block is never worth its round. With width-16 kernels on the existing 12 ms-per-row slope and a per-round oracle, DSpine reaches +3% over DFlash2's oracle on this corpus, all of it on JSON (+17%) and math (+9%). The break-even for a deep round is `cost(16) / cost(8) < E[committed at 15] / E[committed at 7]`, about 1.8 at 97% per-position survival: under ~260 ms where the route costs ~345 today.
+
+## Open
+
+1. **The owner's decision: is the wide-verify kernel work (widths 9..16, target <= ~240 ms on ud) wanted on this evidence?** The cold corpus says a few percent at best; an agent session has more of the segments that pay (tool calls and code blocks at 85-95% acceptance). The session corpus replay (`run-session.sh`, arms `d7` and `d15` per drafter) is the measurement that would say, ~1 h per line.
+2. Fidelity against Tencent's runner (above).
+3. `d9006a401` onto prod (a fix for a route no pick runs today, but MTP at depth 8+ produces wrong text without it), and the README's "Depth must stay <= 7" paragraph.
+4. If DSpine stays: the controller's widths and cost table re-priced for it ({3,7} was fitted to DFlash2), a pure-Q4_0 SoA drafter file against the published Q4_K_M (drafter rows at K-quant routes), the bridge's small ops censused and fused, the converter path, the drafter window re-priced at long context (8192 trained against the pick's 1024).

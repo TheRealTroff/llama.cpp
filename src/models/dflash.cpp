@@ -484,6 +484,13 @@ static ggml_tensor * dspine_block_rows(ggml_context * ctx0, ggml_tensor * t, int
     return ggml_reshape_2d(ctx0, rows, t->ne[0], n * t->ne[2]);
 }
 
+// kill switches for A/B runs: LLAMA_DSPINE_WRITE=0 skips the bridge writes, LLAMA_DSPINE_REFINE=0 keeps the
+// first-pass logits as the lattice scores
+static bool dspine_env(const char * name) {
+    const char * v = getenv(name);
+    return v == nullptr || atoi(v) != 0;
+}
+
 // first token (the anchor) of every block
 static ggml_tensor * dspine_anchor_ids(ggml_context * ctx0, ggml_tensor * tokens, int64_t block, int64_t n_blocks) {
     return ggml_cont_1d(ctx0, ggml_view_2d(ctx0, tokens, 1, n_blocks, block * tokens->nb[0], 0), n_blocks);
@@ -581,9 +588,11 @@ static void build_dspine_lattice(const llm_graph_context & g, const llama_model 
     const int64_t block = n_tokens / n_blocks;
     const int64_t n_pos = block - 1;
     // a longer block is not a draft (the worst-case reserve graph)
-    if (!tokens || n_pos < 1 || block > (int64_t) g.hparams.dflash_block_size || st.q == nullptr) {
+    if (!tokens || n_pos < 1 || block > (int64_t) g.hparams.dflash_block_size) {
         return;
     }
+
+    static const bool refine = dspine_env("LLAMA_DSPINE_REFINE");
 
     ggml_tensor * cand  = ggml_top_k(ctx0, logits, top_k);
     ggml_tensor * unary = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_tokens), cand);
@@ -594,7 +603,11 @@ static void build_dspine_lattice(const llm_graph_context & g, const llama_model 
     ggml_tensor * scores = ggml_reshape_3d(ctx0, dspine_block_rows(ctx0, unary, 1, 1), top_k, 1, n_blocks);
     scores = ggml_reshape_3d(ctx0, ggml_repeat_4d(ctx0, scores, top_k, top_k, n_blocks, 1), top_k * top_k, 1, n_blocks);
 
-    if (n_pos > 1) {
+    if (n_pos > 1 && !(refine && st.q)) {
+        ggml_tensor * rest = ggml_reshape_3d(ctx0, dspine_block_rows(ctx0, unary, 2, n_pos - 1), top_k, 1, (n_pos - 1) * n_blocks);
+        rest   = ggml_repeat_4d(ctx0, rest, top_k, top_k, (n_pos - 1) * n_blocks, 1);
+        scores = ggml_concat(ctx0, scores, ggml_reshape_3d(ctx0, rest, top_k * top_k, n_pos - 1, n_blocks), 1);
+    } else if (n_pos > 1) {
         const int64_t n_ref = n_pos - 1;        // refined rows per block
         const int64_t n_row = n_ref * n_blocks;
 
@@ -849,7 +862,8 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
         cur = ggml_add(ctx0, cur, ffn_inp);
 
-        if (layer.dspine_write) {
+        static const bool dspine_write = dspine_env("LLAMA_DSPINE_WRITE");
+        if (layer.dspine_write && dspine_write) {
             cur = build_dspine_write(*this, model, cur, inp_tokens, il, il == n_layer - 1 ? &dspine : nullptr);
         }
         cb(cur, "l_out", il);
