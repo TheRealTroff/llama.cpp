@@ -965,6 +965,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // contexts share one Metal queue, so graphs still execute in submit order.
     bool async_inject = false;
     bool fused_inject = false; // enc fc+norm runs inside the injection graph, no host round-trip for g
+    // LLAMA_DRAFT_EVICT_FIRST=1: free the cells an injection ages out BEFORE it is injected, so the new rows
+    // take the freed cells and the cell span never passes sink + window (+ one chunk). Without it a request's
+    // new prompt rows land past the end first, and the next draft clears the sequence and re-injects sink +
+    // window from the ring to compact it: once per request, 65 ms at window 1024, 0.52 s at 8192 (perf/dspine.md)
+    bool evict_first = false;
 
     int32_t ring_row_width = 0; // g rows (n_embd_dec), or raw feature rows (n_embd_enc) when fused
 
@@ -1066,8 +1071,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (const char * env = std::getenv("LLAMA_DRAFT_FULL_CTX_MIN")) {
                 full_ctx_min = std::atoi(env);
             }
-            LOG_INF("%s: - drafter context window: sink=%d window=%d full_ctx_min=%d\n",
-                    __func__, n_sink, n_window, full_ctx_min);
+            if (const char * env = std::getenv("LLAMA_DRAFT_EVICT_FIRST")) {
+                evict_first = std::atoi(env) != 0 && full_ctx_min <= 0;
+            }
+            LOG_INF("%s: - drafter context window: sink=%d window=%d full_ctx_min=%d evict_first=%d\n",
+                    __func__, n_sink, n_window, full_ctx_min, evict_first ? 1 : 0);
         }
 
         if (const char * env = std::getenv("DFLASH_FUSED_INJECT")) {
@@ -1147,7 +1155,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         selector_reset[seq_id] = true;
-        windowed[seq_id] = false; // a new request re-fills the cache; re-compact from the ring
+        if (!evict_first) {
+            windowed[seq_id] = false; // a new request re-fills the cache; re-compact from the ring
+        }
 
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
         if (pos_max < N - 1) {
@@ -1237,6 +1247,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // n_kv (= highest used cell + 1, the attention span) would stay at the prefill
     // high-water mark. afterwards aged-out cells are freed incrementally each
     // round and their slots get reused, keeping the cell span bounded.
+    // evict_first: called before rows up to p_end - 1 are injected. A cache that is still inside sink + window
+    // stays compact from here on (windowed); one that already holds more (a restored pre-flag state) is left
+    // to apply_window()'s one-time rebuild.
+    void evict_before_inject(llama_seq_id seq_id, llama_pos p_end) {
+        if (p_end <= n_sink + n_window) {
+            return;
+        }
+        auto * mem = llama_get_memory(params.ctx_dft);
+        if (!windowed[seq_id] && llama_memory_seq_pos_max(mem, seq_id) >= n_sink + n_window) {
+            return;
+        }
+        llama_memory_seq_rm(mem, seq_id, n_sink, p_end - n_window);
+        windowed[seq_id] = true;
+    }
+
     void apply_window(llama_seq_id seq_id, llama_pos n_past) {
         if (n_past <= n_sink + n_window) {
             return;
@@ -1389,6 +1414,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         ? batch_inject.embd + (size_t) i * n_embd_enc // decode copies the batch out, ring first
                         : inp_g             + (size_t) i * n_embd_dec;
                     ring_push(seq_id, batch_in.pos[j], ring_src);
+                }
+            }
+            if (evict_first) {
+                // one sequence's rows are in position order, so its last row in the chunk carries its end
+                for (int32_t i = n_chunk - 1; i >= 0; --i) {
+                    const llama_seq_id seq_id = batch_inject.seq_id[i][0];
+                    if (i == n_chunk - 1 || seq_id != batch_inject.seq_id[i + 1][0]) {
+                        evict_before_inject(seq_id, batch_inject.pos[i] + 1);
+                    }
                 }
             }
 
