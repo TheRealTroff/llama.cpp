@@ -88,6 +88,17 @@ static bool ggml_metal_ssm_conv_wb_cpy(const ggml_tensor * cpy, const ggml_tenso
     }
     return true;
 }
+// the op absorbs only the GGML_METAL_SSM_CONV_WB_MAX copies nearest to it (a conv carries one copy per
+// verify row + 1, so more than that at draft depth 8 and up): a copy farther away stays a plain CPY
+static bool ggml_metal_ssm_conv_wb_absorbed(const ggml_cgraph * gf, int icpy, int iconv) {
+    int n_nearer = 0;
+    for (int j = iconv - 1; j > icpy; j--) {
+        if (ggml_metal_ssm_conv_wb_cpy(gf->nodes[j], gf->nodes[iconv])) {
+            n_nearer++;
+        }
+    }
+    return n_nearer < GGML_METAL_SSM_CONV_WB_MAX;
+}
 
 
 // small-op fusion (GGML_FUSE_SMALL=<bitmask>, perf/small-op-fusion.md). The cache-resident elementwise,
@@ -926,7 +937,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         const int ci = ctx->node_idx(idx);
         for (int j = ci + 1; j < gf->n_nodes && j <= ci + GGML_METAL_SSM_CONV_WB_WINDOW; j++) {
             if (ggml_metal_ssm_conv_wb_cpy(node, gf->nodes[j])) {
-                return 1;
+                if (ggml_metal_ssm_conv_wb_absorbed(gf, ci, j)) {
+                    return 1;
+                }
+                break;
             }
         }
     }
