@@ -306,7 +306,10 @@ dispatch and reads low for the same reason.
 
 **Where the fixed part can go, and what is left of each.**
 - Shorter chains (split-K): the only kernel form that touches it; the ladder's ceiling is ~3.8-3.9% of the width-8 round at
-  s = 4 before a combine pass (section 4). A summation-order change: NUM-TG, the owner's decision.
+  s = 4 before a combine pass (section 4). A summation-order change: NUM-TG, the owner's decision. **BUILT the same day
+  (`splitk-single-op.md`, branch `exp/splitk-single-op`): the ladder was the kernel - K slices as grid threadgroups + a combine
+  dispatch give the width-8 round -4.2% (q4) / -3.0% (ud), +0.8..0.9% at the picks on the standard prompt; K slices inside
+  one threadgroup are flat or slower. PARKED 2026-11-11 (owner: combine it with something that already changes the lineage; against bf16 the split and unsplit kernels are indistinguishable); the code is on the branch only.**
 - Sharing it: a second op in the same concurrency group pays only its saturated work (the law of section 2). The partition is
   set by data dependencies and the hazard tracker; the single-op groups are single because the next op reads their output.
   Encode order inside a group (section 5) was the part of this still on the table, and it is taken on ud.
@@ -442,7 +445,7 @@ Why q4 at width 4 goes the other way was not measured.
 - Non-matmul members (GDN kernel, FA) are charged `t - 5 us`; they are single-op groups at width 8, so this is untested.
 - ~~The 16-row tile vs split-K question of section 4 (d).~~ Closed by the August record (section 4b) and re-measured on
   today's kernels, both lines (forecast 5); section 4c is the explanation. What is left for the 5120-row single-op matmuls is
-  split-K = a numerics decision (owner's).
+  split-K = a numerics decision (owner's). **Built and priced 2026-11-10 evening, parked 2026-11-11 for the next lineage change: `splitk-single-op.md`.**
 - What the fixed part of a dispatch physically is (section 4c): about half to one threadgroup run, follows K. Not identified.
 
 ## Log
@@ -457,3 +460,6 @@ Why q4 at width 4 goes the other way was not measured.
   re-cut on today's kernels, `exp/skinny-r16`): held - 1.134 / 1.006 / 1.005 on the separating rows, nothing faster on either
   line, 1676/1676 dumps identical. Section 4c written: the "more threadgroups" lever is a fixed cost per dispatch read as a
   rate. `LLAMA_QWEN35_CHAIN_FIRST=1` PICKED on ud (controller config +0.8% on a replayed trace, 4 of 4 pairs).
+- 2026-11-10 evening: split-K built on `exp/splitk-single-op` (forecast 6, `splitk-single-op.md`): slices in the grid = the
+  shape ladder of section 4 on every format, slices inside the threadgroup refuted; width-8 round -4.2% q4 / -3.0% ud, decode
+  KLD 7e-6 / 1.3e-5 pairwise, +0.8..0.9% at the picks (wide rounds are 18-26% of round time on the standard prompt).
