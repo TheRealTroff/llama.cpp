@@ -327,6 +327,10 @@ struct server_slot {
     //                                     its whole prefix, else b_mid (block 5 costs the drafter 1.2 ms
     //                                     over block 4, block 8 costs 4-5 ms)
     //   LLAMA_SPEC_EV_BMIN=3, LLAMA_SPEC_EV_BMID=4
+    //   LLAMA_SPEC_EV_BBIG=7              the big block of the rules above. A drafter with a longer block
+    //                                     (--spec-draft-n-max > 7, DSpine: 15) adds a deep tier on top: the full
+    //                                     block is drafted only after a round that verified >= b_big and accepted
+    //                                     all of it (perf/dspine.md). With n_max <= 7 nothing changes.
     //   LLAMA_SPEC_EV_WIDTHS=1,2,3,4,7    candidate verify depths (default: every depth <= b_max)
     //   LLAMA_SPEC_EV_COST=ms,ms,...      cost seed per depth 1..N (default: the Turbo4 8K sweep)
     //   LLAMA_SPEC_EV_CALIB_N=10          pseudo-count behind the seeded calibration bins
@@ -340,10 +344,11 @@ struct server_slot {
         int   mode   = 1;            // 0 full block, 1 hybrid (b_min / b_max), 2 tiered (b_mid / b_max)
         int   b_min  = 3;
         int   b_mid  = 4;
-        int   b_max  = 7;
+        int   b_big  = 7;            // the big block of the hybrid / tiered rule
+        int   b_max  = 7;            // the drafter's block cap; > b_big adds the deep tier
         bool  widths[KMAX + 1];
         float cost  [KMAX + 1];      // ms per round at verify depth k
-        static constexpr int   NG      = 3;   // position groups: 1 | 2-3 | 4+ (deeper positions accept less at equal p)
+        static constexpr int   NG      = 4;   // position groups: 1 | 2-3 | 4-7 | 8+ (the last only with a deep tier)
         float hit   [NG][NB];        // calibration: accepted count per position group x confidence bin
         float cnt   [NG][NB];        //              observed count
         int   hist  [KMAX + 1];      // verify depths picked
@@ -424,7 +429,7 @@ struct server_slot {
             return std::max(0, std::min(NB - 1, (int) (p * NB)));
         }
         static int grp(int i) {
-            return i == 0 ? 0 : (i <= 2 ? 1 : 2);
+            return i == 0 ? 0 : (i <= 2 ? 1 : (i <= 6 ? 2 : 3));
         }
         float q(int i, float p) const {
             return hit[grp(i)][bin(p)] / cnt[grp(i)][bin(p)];
@@ -440,6 +445,8 @@ struct server_slot {
             b_min = std::max(1, std::min(b_max, b_min));
             b_mid = getenv("LLAMA_SPEC_EV_BMID") ? atoi(getenv("LLAMA_SPEC_EV_BMID")) : 4;
             b_mid = std::max(b_min, std::min(b_max, b_mid));
+            b_big = getenv("LLAMA_SPEC_EV_BBIG") ? atoi(getenv("LLAMA_SPEC_EV_BBIG")) : 7;
+            b_big = std::max(b_mid, std::min(b_max, b_big));
             dbg   = getenv("LLAMA_SPEC_EV_DBG") ? atoi(getenv("LLAMA_SPEC_EV_DBG")) : 0;
 
             for (int k = 0; k <= KMAX; ++k) {
@@ -463,6 +470,11 @@ struct server_slot {
             }
             for (int k = 0; k <= KMAX; ++k) {
                 cost[k] = cs.empty() ? 100.0f : cs[std::min((size_t) std::max(0, k - 1), cs.size() - 1)];
+                // no seed past the big block: 9..16 columns cost one flat step over 8 (1.6x with the fused
+                // 16-column tile, GGML_MM_SKINNY_N16; the EMA finds the real number, 2.5x without the tile)
+                if (!cs.empty() && k > b_big && (size_t) k > cs.size()) {
+                    cost[k] = 1.6f * cs.back();
+                }
             }
             // calibration seed: acceptance by position group x top-1 confidence bin, free-form corpus
             // (spec-verify-narrow.md section 7: position 1 accepts 96% at p >= 0.9, positions 2+ ~88%)
@@ -470,6 +482,9 @@ struct server_slot {
                 { 0.20f, 0.20f, 0.22f, 0.24f, 0.46f, 0.54f, 0.50f, 0.72f, 0.72f, 0.96f },
                 { 0.20f, 0.20f, 0.22f, 0.32f, 0.35f, 0.38f, 0.45f, 0.55f, 0.60f, 0.88f },
                 { 0.20f, 0.20f, 0.22f, 0.30f, 0.35f, 0.45f, 0.42f, 0.45f, 0.55f, 0.86f },
+                // 8+: fitted on a pinned depth-15 session trace (q4, DSpine, perf/dspine.md). The 4-7 seed's .86 top
+                // bin never lets a 15-product pass, and positions the rule never verifies are never relearned
+                { 0.36f, 0.36f, 0.36f, 0.36f, 0.36f, 0.46f, 0.46f, 0.61f, 0.61f, 0.94f },
             };
             const float n0 = getenv("LLAMA_SPEC_EV_CALIB_N") ? atof(getenv("LLAMA_SPEC_EV_CALIB_N")) : 10.0f; // light seed: a request relearns its own bins within a dozen rounds (A/B round 2, math)
             for (int g = 0; g < NG; ++g) {
@@ -491,8 +506,9 @@ struct server_slot {
             int rb, rk;
             if (replay_next(rb, rk)) return std::max(1, std::min(b_max, rb));
             if (mode == 0) return b_max;
-            if (mode == 2) return (last_k >= 4 && last_full) ? b_max : b_mid;
-            return (last_k >= 4 || last_full) ? b_max : b_min;
+            if (b_max > b_big && last_k >= b_big && last_full) return b_max; // deep tier
+            if (mode == 2) return (last_k >= 4 && last_full) ? b_big : b_mid;
+            return (last_k >= 4 || last_full) ? b_big : b_min;
         }
 
         // conf: per-position drafter confidence of the block just drafted; n_avail = drafted tokens
@@ -571,7 +587,7 @@ struct server_slot {
                 if (bhist[k]) bh += string_format("%d:%d ", k, bhist[k]);
                 c += string_format("%.1f ", cost[k]);
             }
-            for (int g = 0; g < NG; ++g) {
+            for (int g = 0; g < (b_max > b_big ? NG : NG - 1); ++g) {
                 for (int b = 5; b < NB; ++b) q += string_format("%.2f ", hit[g][b] / cnt[g][b]);
                 q += "| ";
             }
