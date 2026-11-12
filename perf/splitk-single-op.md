@@ -1,8 +1,16 @@
-# Split-K for the 5120-row matmuls that run alone in their group: BUILT + PRICED on both lines 2026-11-10 - width-8 round -3.0% (ud) / -4.2% (q4), +0.8..0.9% at the picks on the standard prompt, a summation-order change (NUM-TG), indistinguishable from the unsplit kernel against bf16 - PARKED 2026-11-11, to ride along with the next lineage change; THE CODE IS ON THE BRANCH ONLY
+# Split-K for the 5120-row matmuls that run alone in their group: MERGED to prod + PICKED on both lines 2026-11-12 (`GGML_MM_SKINNY_KS=8`, NUM-TG) with the DSpine mint - width-8 round -3.0% (ud) / -4.2% (q4) when priced, -2.8% / -3.6% on the merged build; a summation-order change, indistinguishable from the unsplit kernel against bf16; one allocation defect found by the multi-slot gate and fixed before the mint
 
 Owner 2026-11-10: "let's lift that stone".
 
-**Status: PARKED 2026-11-11.** Owner: "I think I'm going to take your original advice and park this for now (note on prod though) and combine it with something that already changes the lineage". This note, the pointers to it and the
+**Status: MERGED + PICKED 2026-11-12** (owner: "All looks good I think. Merge and mint." - with the DSpine adoption, the
+lineage change it was parked to ride along with). Merge `61a91c72e`, manifest entry `GGML_MM_SKINNY_KS=8|NUM-TG|both` in
+`perf/pick.sh`. Section 10 has the merge gate, the defect it found and the new multi-slot / vision references. The mint is
+recorded in `perf/README.md` "The prod pick".
+
+~~**Status: PARKED 2026-11-11.**~~ (history; the take-up steps below were followed, and step 3 was missing a multi-slot arm -
+section 10)
+
+**Was: PARKED 2026-11-11.** Owner: "I think I'm going to take your original advice and park this for now (note on prod though) and combine it with something that already changes the lineage". This note, the pointers to it and the
 skill section are on prod; the kernel, the route, the allocation hook and the eval-shape test hook are NOT - they live on
 `exp/splitk-single-op` (worktree removed, branch kept). Nothing in a pick changes.
 
@@ -13,7 +21,8 @@ arms on a line):
 2. The flag is `GGML_MM_SKINNY_KS=8` on both lines (mode 2 and the route - ne01 = 5120, K >= 6144, widths 6-8 - are the
    defaults). It needs a manifest entry in `perf/pick.sh` (class NUM-TG, both lines); none exists.
 3. Gate: MUL_MAT eval suite + the real shapes (`GGML_TEST_MM_EVAL_SHAPES`), the pinned width-8 round, the controller's
-   `cost [..]` line. The texts fork: mint, do not replay (section 7).
+   `cost [..]` line. **And the multi-slot gate (`perf/run-multislot-gate.sh LONG=1`, both lines) - this list did not have
+   it and the route had an allocation defect only a multi-sequence graph shows (section 10).** The texts fork: mint, do not replay (section 7).
 4. Numerics are priced (sections 5, 6, 9); re-run section 9 only if the kernel or the files changed.
 The harness scripts of this note are on the branch under `perf/splitk-harness/` (they carry the session's absolute paths:
 set `B` and `SP`); `perf/kld-paired.py` (the paired reading of a `kld-fisher.py --out` rows file) is on prod.
@@ -314,6 +323,63 @@ Paired per position, KL(bf16 || KS 8) - KL(bf16 || unsplit):
 **Reading for the decision:** the split is a change of 5e-6..1.3e-5 pairwise with no measurable sign against the model as
 trained. The lineage cost (texts fork, the wide-round arms re-mint) stands; an accuracy cost does not.
 
+## 10. Merge to prod 2026-11-12: the gate, the fold defect, the new references
+
+Merged as `61a91c72e` (clean), built, then gated before the manifest entry was committed.
+
+**Kernel gate (scratch `splitk-gate1`).** Real shapes: q4 19/19 with the flag unset and at `=8` (4 split pipelines), ud 20/20
+and 20/20 (18 split pipelines). Flag unset against the pre-merge binary, seeded MUL_MAT dumps: 1676/1676 identical on both
+lines - the unset route is the old pipelines byte for byte.
+
+**Pinned pairs, split off / on, two alternating runs** (`splitk-nov12-ks{0,8}-r{1,2}`, `run-w8-decomp.sh` anchor step):
+
+| arm | split off | split on |
+|---|---|---|
+| q4 depth 7, round | 121.1 / 121.4 ms | 117.0 / 116.6 ms (-3.6%) |
+| q4 depth 7, text | `86213d038a29` | `f07b0f8c58e6` (on record: the Nov 10 q4 Turbo4 300 controller text) |
+| ud depth 7, round | 149.1 / 149.2 ms | 144.7 / 145.2 ms (-2.8%) |
+| ud depth 7, text | `ce826d8a3cbd` | `ce826d8a3cbd` |
+| depth 3, both lines | record texts | record texts, round unchanged (the route does not fire at width 4) |
+
+**The defect (found by the multi-slot gate, `msgate-nov12-ks8-r{1,2}`).** ud: all three slots printed `0000000000000000`,
+acceptance 0, then `Invalid input batch`. q4: the sync guard fired - both command buffers `scheduled`, GPU start 0.000,
+never launched. Deterministic (x2 each). Cause, read from the guard's graph dump: in a multi-sequence graph the GDN out
+projection is `linear_attn_out-N  src0=q4_0_soa[6144 5120] src1=f32[6144 3 2 1]`. `ggml_metal_op_mul_mat` folds it to
+`[6144, 6]` and calls the encoder with the FOLD, so `ggml_metal_mul_mat_skinny_ks` said 8 and the encoder bound the partials
+at `dst + nbytes`; the allocation query (`ggml_metal_op_mul_mat_extra_splitk`, called by `get_alloc_size` with the graph's
+3D node) failed the `ne[2] != 1` test and reserved nothing. 8 x 5120 x 6 x 4 = 983 KB written behind dst: over live tensors
+(ud) or past the buffer (q4). It is the 2026-09-23 defect on a new scratch (`perf/slot-mix.md` Resolution, the rule in the
+`metal-divergence-hunt` skill): a route that takes scratch behind dst is decided from the same FOLDED shape at allocation
+and at encode. Fix: the allocation query folds first (`ggml_metal_mul_mat_soa_folds` / `_fold`), as
+`ggml_metal_op_mul_mat_extra_src1f16` does. One-slot graphs never fold; every gate run on the branch was one slot.
+
+Two things that hid it:
+- The encoder's `assert(ggml_metal_op_mul_mat_extra_splitk(op) != 0)` asks the question about the encoder's own (folded)
+  op, so it passes by construction even in a debug build. It does not compare against what the allocator was asked.
+- `perf/vision/run-vision-multislot.sh` had no sync guard and counted only rows that came back: the hung q4 server held
+  both concurrent phases for the driver's 1800 s each and the gate printed PASS over zero rows. Fixed the same evening
+  (`GGML_METAL_SYNC_TIMEOUT`, a missing row is a failure).
+
+**After the fix** (`msgate-nov12-ks8fix-r{1,2}`, `visgate-nov12-ks8fix{,-r2}`, both lines, every text read, acceptance
+normal). The gates' rounds are 6-8 columns wide (3 slots x depth 1 = 6), the split's widths, so references move:
+
+| gate | ud | q4 |
+|---|---|---|
+| multi-slot short | slot 2 `ff519f555a75` -> `a3c90139bbfd` (its text before 2026-09-24) | unchanged |
+| multi-slot long | unchanged | execs:2 `28ff51768e4d`, execs:3 `db5040e9fdac`, mix:0 `64a49312d01f` (its text before DSpine), mix:2/3 = their execs twins |
+| vision one slot | meal `e191c9ffa65e` | meal `69e91610d591`, sober `271b1bbc38ba` |
+| vision multi-slot | quad/img-steak `f8fa7ab1fad7`, quad/img-bar `f51eae3fcd33` | mixed/txt-chat `2ca2755fa463`, mixed/txt-prose `520cee9650d9`, quad/img-rome `1f460b38490c`, quad/img-bar `8c9f36a98b85` |
+
+Stable x2 (the one-slot vision rows x3: the pre-fix run printed the same shas, a one-slot graph never took the bad route).
+The new references are in `perf/run-multislot-gate.sh` and `perf/vision/run-vision-gate-arm.sh` with dated comments.
+
+Attribution of the vision moves (`visgate-nov12-ks0-*`, the same manifest with `GGML_MM_SKINNY_KS=0`, one run): the vision
+gate had not been run since DSpine became the drafter. With the split off, q4 one-slot holds its old references and
+mixed/txt-prose alone moves (`f63f6c798c0b`); ud multi-slot holds and the one-slot meal / tonic / sober rows move
+(`409d7afd0716` `8e79eec2ff22` `313003ab0d24`; tonic is "which costs" for "and it costs"). So part of the vision movement
+is the drafter (which rounds accept decides the column a token is computed in), and the one-slot arm at fixed depth 1
+does reach the split through its 6-8 token prefill chunks. The recorded references are the split-on ones, the pick.
+
 ## Log
 
 - 2026-11-10: opened; forecast 6 frozen (27e55f9c8); both layouts built on the q4_0 SoA tile (52c9deeb7), mode 1 refuted,
@@ -323,3 +389,5 @@ trained. The lineage cost (texts fork, the wide-round arms re-mint) stands; an a
   against the trained model: it was not; now it is - indistinguishable on both lines. The "neither order is the more exact
   one" sentences struck.
 - 2026-11-11: PARKED. Owner: "I think I'm going to take your original advice and park this for now (note on prod though) and combine it with something that already changes the lineage". Docs + skill section + `perf/kld-paired.py` to prod; code stays on the branch; worktree removed.
+- 2026-11-12: MERGED + PICKED with the DSpine mint (owner: "All looks good I think. Merge and mint."). The multi-slot gate
+  found the fold defect of section 10 before the mint; fixed, references re-recorded.

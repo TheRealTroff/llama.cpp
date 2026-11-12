@@ -14,7 +14,7 @@ PORT=${PORT:-8098}
 OUT=/Users/troff/play/kvquant-experiments/results
 case "$LINE" in   # slot 1 = 01-code-explain, 2 = 02-prose-creative, 3 = 03-chat-support (perf/prompts, chat-templated)
   q4) REF="fa07afbb6c44 b5639c4c0996 68e5283468ff" ;;   # 2026-09-23 fix gate, prod adea1cc69 (slot-mix.md Resolution)
-  ud) REF="fa07afbb6c44 ff519f555a75 68e5283468ff" ;;   # slot 2 a3c90139bbfd -> ff519f555a75 2026-09-24 evening (GGML_FA_GQA_WMIN=1: the f16 width-2 calls at 512 cells left the vec kernel; stable x4, mint prodpick-sep24-gqaw12-ud); slots 1/3 = the first ud run, mint prodpick-sep23-multislot-ud
+  ud) REF="fa07afbb6c44 a3c90139bbfd 68e5283468ff" ;;   # slot 2 ff519f555a75 -> a3c90139bbfd 2026-11-12 (GGML_MM_SKINNY_KS=8: the gate's rounds are 6 columns, the split's widths; the text it had before 2026-09-24; stable x2, msgate-nov12-ks8fix-r{1,2}-ud); before that: slot 2 a3c90139bbfd -> ff519f555a75 2026-09-24 evening (GGML_FA_GQA_WMIN=1: the f16 width-2 calls at 512 cells left the vec kernel; stable x4, mint prodpick-sep24-gqaw12-ud); slots 1/3 = the first ud run, mint prodpick-sep23-multislot-ud
   *) echo "unknown LINE $LINE"; exit 1 ;;
 esac
 ARM=${ARM:-split}   # ARM=classes runs the per-slot context sizes layout (--ctx-seq-sizes) against the split arm's references (exp/kv-size-classes, MERGED 2026-09-25)
@@ -55,8 +55,9 @@ rc_short=$prc
 #       coordinator differs from the old route's row (cf057877480d -> ef89fa0c0a9c), the executors' mix texts held
 if [ "${LONG:-0}" = 1 ]; then
   case "$LINE" in
-    q4) REF_LONG="${REF_LONG_Q4:-execs:1:67b0b590dd7b execs:2:d5fa80109900 execs:3:eae23bbebec0 solo:0:d0d8cd0eb2d8 mix:0:eeffe5ac0857 mix:1:67b0b590dd7b mix:2:d5fa80109900 mix:3:eae23bbebec0}" ;;   # execs 1-3 = the mix shas since 2026-09-24 evening (GGML_FA_GQA_WMIN=1 puts the executors-alone width-2 calls on the tile at every extent; before, KVMIN=8192 kept them on the vec kernel and their text differed from the mix phase)
-    # q4 mix:0 = eeffe5ac0857 since 2026-11-12 (the DSpine drafter: x3 stable, every other phase unchanged; with PICK_DRAFTER=DFlash2 and LLAMA_DRAFT_WINDOW=1024 it is still 64a49312d01f, evict-first on or off - perf/dspine.md "Adoption"). Not minted.
+    q4) REF_LONG="${REF_LONG_Q4:-execs:1:67b0b590dd7b execs:2:28ff51768e4d execs:3:db5040e9fdac solo:0:d0d8cd0eb2d8 mix:0:64a49312d01f mix:1:67b0b590dd7b mix:2:28ff51768e4d mix:3:db5040e9fdac}" ;;   # 2026-11-12 GGML_MM_SKINNY_KS=8 (a summation-order change at 6..8 columns): execs:2 d5fa80109900, execs:3 eae23bbebec0, mix:0 eeffe5ac0857 and their mix twins moved, stable x2 (msgate-nov12-ks8fix-r{1,2}-q4), ud unchanged; before that: execs 1-3 = the mix shas since 2026-09-24 evening (GGML_FA_GQA_WMIN=1 puts the executors-alone width-2 calls on the tile at every extent; before, KVMIN=8192 kept them on the vec kernel and their text differed from the mix phase)
+    # q4 mix:0 is 64a49312d01f again under GGML_MM_SKINNY_KS=8 (2026-11-12 evening, the line above); without the split it was
+    # eeffe5ac0857 since 2026-11-12 (the DSpine drafter: x3 stable, every other phase unchanged; with PICK_DRAFTER=DFlash2 and LLAMA_DRAFT_WINDOW=1024 it is still 64a49312d01f, evict-first on or off - perf/dspine.md "Adoption"). Not minted.
     ud) REF_LONG="${REF_LONG_UD:-execs:1:36529d9fb3fe execs:2:039bf7ad9b41 execs:3:9c7f73d13fb8 solo:0:d6c3f3372554 mix:0:ef89fa0c0a9c mix:1:36529d9fb3fe mix:2:039bf7ad9b41 mix:3:9c7f73d13fb8}" ;;
   esac
   export TAG="$TAG-long" KV=turbo4 PHASES=execs,solo,mix EXEC_ROUNDS=1 NPRED_EXEC=100 NPRED_SOLO=32 NPRED_MIX=200 \
