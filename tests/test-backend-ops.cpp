@@ -10158,6 +10158,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 8448, nb, true, false, 0, 0,
                                                             GGML_PREC_F32, type_KV, type_KV));
         }
+        // widths 9-16 = a 16-token draft block's verify round (GGML_FA_GQA_WMAX=16: every 24/16-row tile plan)
+        for (int nb : { 9, 10, 11, 12, 13, 14, 15, 16 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 512, nb, true, false, 0, 0,
+                                                            GGML_PREC_F32, type_KV, type_KV));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 8448, 16, true, false, 0, 0,
+                                                        GGML_PREC_F32, type_KV, type_KV));
     }
 
     // Multi-stream server graphs hand the projections a [k, n_tok, n_stream] activation:
@@ -10182,7 +10189,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // 2026-09-03 while 2 slots worked; these pin it against the CPU reference.
     for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_TURBO4_0 }) {
         for (int64_t nseq : { 2, 3, 4, 8 }) {
-            for (int nb : { 1, 8 }) {
+            for (int nb : { 1, 8, 16 }) {
                 test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, nseq}, 512, nb, true, false, 0, 0,
                                                                 GGML_PREC_F32, type_KV, type_KV));
             }
@@ -10202,7 +10209,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // {0,2,1,3}, the ns10=ns20=8 pipelines), streams as nr23[1].  The head-major default
     // layout above never exercises the stream stride the server actually uses.
     for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_TURBO4_0 }) {
-        for (auto sh : std::vector<std::pair<int64_t,int>>{ {1,170}, {2,177}, {2,4}, {2,1}, {3,170}, {3,4}, {3,7}, {3,1}, {4,181}, {4,1} }) {
+        for (auto sh : std::vector<std::pair<int64_t,int>>{ {1,170}, {2,177}, {2,4}, {2,1}, {3,170}, {3,4}, {3,7}, {3,1}, {4,181}, {4,1}, {1,13}, {1,16}, {2,16}, {3,11} }) {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, sh.first}, 256, sh.second, true, false, 0, 0,
                                                             GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}, false));
         }
@@ -10880,7 +10887,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // the controller's deep verify rounds (widths 7-8) at 96K and at the 200K slot save's length: the width-8
     // decode FA is 47% of the 200K width-8 round (perf/fa-w8-gqa-tile.md); width 4 at 204800 is the tiled reference
     for (int64_t kv : { 98304, 204800 }) {
-        for (int nb : { 4, 7, 8 }) {
+        for (int nb : { 4, 7, 8, 16 }) {
             if (kv == 98304 && nb == 4) {
                 continue; // already above
             }
