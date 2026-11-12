@@ -33,8 +33,46 @@ one level down, and it bit the `GGML_MV_EXT_V2` work on 2026-08-22.
 
 ## The prod pick
 
+**2026-11-12 evening (owner: "All looks good I think. Merge and mint."): MINTED - the DSpine drafter (window 8192,
+evict-first), the GQA cap at 16, and split-K (`GGML_MM_SKINNY_KS=8`, merged `61a91c72e` and picked the same evening, NUM-TG,
+both lines). Mint `prodpick-nov12-dspine-ks8-{q4,ud}`, prod `28b2529f1`, binary 11-12 19:17, run 20:20-21:31.** These are the
+records now; the entries below are history.
+
+| arm | q4 t/s | q4 sha | vs Nov 10 | ud t/s | ud sha | vs Nov 10 |
+|---|--:|---|--:|--:|---|--:|
+| f16 300 | 33.39 / 33.35 | `d2953fccfb41` (held) | +1.3% | 31.54 / 31.55 | `9c53aaade052` (held) | -2.5% |
+| f16 600 | 35.88 / 35.78 | `441120c66064` (held) | +4.1% | 33.70 / 33.73 | `86b6e9b02cf0` (held) | +4.6% |
+| MTP depth 1, 300 | 23.57 | `d2953fccfb41` | -2.3% | 20.34 | `9c53aaade052` | +1.4% |
+| no speculation, f16 300 | 14.29 | `d2953fccfb41` | -2.1% | 13.43 | `9c53aaade052` | +1.7% |
+| Turbo4 300 (controller) | 34.42 | `7c5254d01b12` (was `f07b0f8c58e6`) | -0.6% | 35.02 | `ce826d8a3cbd` (was `d180ae89f168`) | +7.6% |
+| Turbo4 600 (controller) | 32.85 / 33.92 | `61c00439a03a` / `f1fb571522e4` (was `801cb0758d4e`) | -4.4% / -1.3% | 32.84 / 32.87 | `7eaeffa2a01e` x2 (was `abc0c5af7300`) | +8.0% |
+| Turbo4 no speculation, 300 | 14.76 | `7c5254d01b12` (held) | +2.0% | 13.33 | `d180ae89f168` (held) | +2.0% |
+| thinking on, pinned depth 3 | 33.10 / 33.06 | `936bb8d4bda4` / `46551bf29983` (held) | +6% (31.2) | 30.54 / 30.52 | `05d8db2eee6b` / `e9cf1f12776a` x2 (was `b25ab26e0696` / `ce68a3dfa8fc`) | +9% (27.9-28.2) |
+| thinking on, the pick | 35.51 | `ac99e7b97bfd` / `8f14527fc757` | +11% (32.0) | 31.27 | `8c56850bfe41` / `3d060cd39130` | +14% (27.2-27.5) |
+| thinking on, no speculation | 14.81 | `3e7c0e849940` / `e19e0b5db88a` (held) | +2% | 13.32 | `05d8db2eee6b` / `23eead18837b` (held) | +2% |
+
+"vs Nov 10" = `prodpick-nov10-chainfirst` (thinking arms: the Nov 11 first readings). The partial-env arm reads 19.98 (q4,
+`95fb10b8e7da`) and 14.08 (ud). Multi-slot split + classes, short + long: PASS on both lines. Vision one-slot + multi-slot:
+PASS on both lines. Both against the references re-recorded this evening (below).
+- **Texts.** Every fixed arm that does not reach widths 6-8 holds its text. The Turbo4 controller arms have new texts on
+  both lines (a new drafter and a summation-order change at widths 6-8; controller arms fork on timing as before - q4 600
+  read two texts in two runs, ud one text twice). The ud pinned thinking-on text moved and is stable x2 (second reading
+  `prodpick-nov12-dspine-ks8-thinkr2-*`); its thinking half is now the no-speculation arm's.
+- **Speed.** With thinking on, the picks are +11% (q4) and +14% (ud) over the Nov 11 readings and the controller is ahead
+  of pinned depth 3 on both lines (+7% q4, +2.4% ud; it was -2.5% on ud). Thinking off: ud Turbo4 +8%; q4 Turbo4 600 is
+  1-4% BELOW DFlash2's record - the q4 thinking-off slowdown `perf/dspine.md` reports, which the session replay shows
+  reversed on agent sessions (+6.8%). The no-speculation arms moved -2..+2% with nothing changed for them (machine state).
+- **Split-K had a defect the pre-mint gate caught** (`perf/splitk-single-op.md` section 10): in a multi-sequence graph the
+  folded out projection took the split route with no scratch reserved - garbage on ud, a GPU hang on q4. Fixed in
+  `3234007dc` before the mint. The branch had only ever been gated on one slot.
+- **References re-recorded** (stable x2 or x3, texts read; `run-multislot-gate.sh`, `vision/run-vision-gate-arm.sh`): the
+  gates' rounds are 6-8 columns wide. ud multi-slot slot 2 `a3c90139bbfd`; q4 long arm execs:2 `28ff51768e4d`, execs:3
+  `db5040e9fdac`, mix:0 `64a49312d01f`; vision one-slot meal (both lines) and sober (q4); six multi-slot vision texts.
+  With the split off the DSpine manifest alone moves q4 mixed/txt-prose and three ud one-slot vision rows (one run).
+- `run-vision-multislot.sh` now arms the sync guard and fails on a missing row (it printed PASS over a hung server).
+
 **2026-11-12 (owner: "1-3 but hold the mints for now. I want you to have a look at the wide attention first"): THE PICK'S DRAFTER
-IS DSpine - NOT MINTED.** Every t/s record and every controller-arm reference below this entry is DFlash2's until a mint runs.
+IS DSpine - ~~NOT MINTED~~ MINTED the same evening (entry above).** ~~Every t/s record and every controller-arm reference below this entry is DFlash2's until a mint runs.~~
 (1) **Manifest (`perf/pick.sh`, prod `09b94f141`)**: `PICK_DRAFTER` = `Qwen3.8-27B-DSpine-b16-pureQ4_0-SOA-V1-FOLD-UD.gguf` on both
 lines, `LLAMA_DRAFT_WINDOW=8192` (was 1024), `LLAMA_DRAFT_EVICT_FIRST=1` (new: the windowed drafter cache is no longer rebuilt per
 request). Controller widths {3,7} unchanged. Why: +4.5% ud / +4% q4 over DFlash2 under the controller on the session replay
@@ -54,7 +92,7 @@ command buffer - wrong text at verify width 9 and up, and a profile of a differe
 (5) **The wide attention** (`perf/fa-w16-gqa.md`): at verify widths 9-16 the decode FA was on the plain 8-row route, 12 KV passes
 per KV head where the 24-row GQA tile needs 4. `GGML_FA_GQA_WMAX=16` (no kernel change, bitwise identical on 4915/4915 seeded
 dumps per line) takes 14% (q4) / 19.5% (ud) off the call at 200K; the ud 200K width-16 round goes 635 -> 584 ms, same text. At
-200K attention is 44% of that round (6% at 8K). ~~`proposed` in the manifest, not picked - the pick has no width above 8 today.~~ **PICKED the same day (owner: "Raise the cap btw, I don't see a downside to it"): the manifest's one `GGML_FA_GQA_WMAX` entry is 16 on both lines, NOT MINTED. Gate `cap16-nov12` + `msgate-nov12-cap16-{ud,q4}` (prod `d3d1e4c8e` + the manifest, binary 11-12 10:44): pinned depth 3 / 7 / 15 at 8K = `86213d038a29` (q4) / `ce826d8a3cbd` (ud) on all six arms, the depth-15 `fa-route:` lines are GQA tiles only, multi-slot short + long PASS on both lines.**
+200K attention is 44% of that round (6% at 8K). ~~`proposed` in the manifest, not picked - the pick has no width above 8 today.~~ **PICKED the same day (owner: "Raise the cap btw, I don't see a downside to it"): the manifest's one `GGML_FA_GQA_WMAX` entry is 16 on both lines, ~~NOT MINTED~~ minted the same evening. Gate `cap16-nov12` + `msgate-nov12-cap16-{ud,q4}` (prod `d3d1e4c8e` + the manifest, binary 11-12 10:44): pinned depth 3 / 7 / 15 at 8K = `86213d038a29` (q4) / `ce826d8a3cbd` (ud) on all six arms, the depth-15 `fa-route:` lines are GQA tiles only, multi-slot short + long PASS on both lines.**
 A 32-row plan (3 passes) is built and refuted on `exp/fa-w16-gqa`.
 
 **2026-11-11 (owner: "The fix is a no-brainer"; "Yes" to a thinking-on arm; "I would *love* to have a number where the thinking
