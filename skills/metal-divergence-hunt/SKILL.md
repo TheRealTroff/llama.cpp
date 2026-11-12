@@ -218,3 +218,33 @@ ran. Width 16 passes that (one conv-carry copy per row and conv); no pick width 
   NODE COUNT of a command buffer, not a flag, points at a fixed-size table in the instrument.
 - The census tools split decode from prefill at 8 columns: `CENSUS_DECODE_WMAX=16` for a depth-15 drafter (on
   `exp/dspine`), or the width-16 rows are filed under prefill and "rounds" reads 3.
+
+## A text fork inside an agent-session turn: the margin, teacher-forced (2026-11-12)
+
+Two replays of one session turn part (a drafter-side change, a restore, a controller arm). Before any hunt, the margin at
+the fork token (memory `check-logit-margin-before-hunting`): within ~0.3 log-prob it is rounding.
+
+- Regenerating the turn with `logprobs` on a speculating server does not work: accepted tokens come back with
+  `logprob 0.0` and an empty `top_logprobs` (1 of 1286 tokens had them). A no-speculation server parts from both
+  texts earlier (width-1 numerics), so it never reaches the fork on its own.
+- Teacher-force instead, on a NO-SPEC server under the same pick env: `POST /apply-template` with the turn's
+  `messages`, `tools` and `chat_template_kwargs` (the script's effort) returns the rendered prompt ending in
+  `<|im_start|>assistant\n<think>\n`; append the reasoning text up to the fork (strip the trailing space: it belongs
+  to the next token) and `POST /completion` with `n_predict 1, n_probs 5`. Check `prompt_n` against the replay's
+  `prompt_tokens` + the fork's token index. If the fork is in the answer, append `reasoning + "\n</think>\n\n" + content`
+  (verify the join against a turn where the texts agree).
+- Find the fork on `reasoning_content` and `content` separately; a diff of the dumped message finds the first
+  DIFFERENT FIELD in dump order, not the first different token.
+- Second witness, free: start the UNCHANGED configuration cold on that turn. If it lands on the "changed" arm's
+  token, the fork follows the drafter's state, not the change (2026-11-12: evict-first, `pilot10` turn 14, 0.09 apart).
+
+## A drafter swap is a routing change for every saved artifact (2026-11-12)
+
+The drafter cannot change the text, so a swap looks safe to gate by shas alone. What it does change: (1) which target
+layers the feature ring holds - two drafters with the same row width accept each other's saved ring silently (fixed:
+the `'DFR2'` state carries the drafter's size and layers); (2) the drafter KV saved beside it; (3) prefix saves, whose
+`.meta` identity now names the drafter; (4) every gate reference that depends on the acceptance pattern (the
+multi-slot mixed phase, the controller arms). Before adopting a drafter: grep for what is keyed on it, run
+`run-slot-save-gate.sh` (fresh / reuse / restore, and a restore of a save made by the OTHER drafter),
+`run-prefix-auto-gate.sh`, and `run-multislot-gate.sh LONG=1` on both lines; isolate any moved text with the old
+drafter on the SAME build before calling it the drafter's.
