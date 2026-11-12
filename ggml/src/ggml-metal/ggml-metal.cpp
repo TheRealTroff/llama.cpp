@@ -218,6 +218,7 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
         case GGML_OP_MUL_MAT:
             {
                 res += ggml_metal_op_mul_mat_extra_src1f16(tensor);
+                res += ggml_metal_op_mul_mat_extra_splitk(tensor);
             } break;
         case GGML_OP_MUL:
         case GGML_OP_GLU:

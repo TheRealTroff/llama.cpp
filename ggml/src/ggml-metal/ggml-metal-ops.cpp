@@ -3709,6 +3709,69 @@ size_t ggml_metal_op_mul_mat_extra_src1f16(const ggml_tensor * op) {
     return GGML_PAD(ggml_nelements(op->src[1])*sizeof(ggml_fp16_t), 32);
 }
 
+// GGML_MM_SKINNY_KS=2|4|8|16 (+ GGML_MM_SKINNY_KS_MODE=1|2, default 2): the split-K forms of the q4_0 SoA skinny tile for the
+// small-row matmuls that run alone in their concurrency group (perf/splitk-single-op.md, 2026-11-10). Routed for stored
+// Q4_0_SOA rows, 2D, widths 6..8, GGML_MM_SKINNY_KS_NE01_MIN (5120) <= ne01 <= GGML_MM_SKINNY_KS_NE01 (5120), K of at least
+// GGML_MM_SKINNY_KS_K (6144) in slices of at least GGML_MM_SKINNY_KS_KMIN (256) activations that are whole 64-K steps: in the
+// Qwen3.8 graphs that is ffn_down and the attention / GDN out projections, which run alone. The gate is by shape because
+// mode 2's barrier ends the concurrency group: on a row that shares its group (the drafter's 5120x4096 attn_q with k and v)
+// it cost +35 us per group (2026-11-10). Changes the K summation order: not byte-identical.
+// Decided from the op alone: the allocation (mode 2's partials live after dst) and the encode must agree.
+static int ggml_metal_mul_mat_skinny_ks_mode(void) {
+    static const int env_mode = getenv("GGML_MM_SKINNY_KS_MODE") ? atoi(getenv("GGML_MM_SKINNY_KS_MODE")) : 2;
+    return env_mode == 1 ? 1 : 2;
+}
+
+static int ggml_metal_mul_mat_skinny_ks(const ggml_tensor * op) {
+    static const int env_ks      = getenv("GGML_MM_SKINNY_KS")          ? atoi(getenv("GGML_MM_SKINNY_KS"))          : 0;
+    static const int env_ne01    = getenv("GGML_MM_SKINNY_KS_NE01")     ? atoi(getenv("GGML_MM_SKINNY_KS_NE01"))     : 5120;
+    static const int env_ne01min = getenv("GGML_MM_SKINNY_KS_NE01_MIN") ? atoi(getenv("GGML_MM_SKINNY_KS_NE01_MIN")) : 5120;
+    static const int env_kmin    = getenv("GGML_MM_SKINNY_KS_KMIN")     ? atoi(getenv("GGML_MM_SKINNY_KS_KMIN"))     : 256;
+    static const int env_k       = getenv("GGML_MM_SKINNY_KS_K")        ? atoi(getenv("GGML_MM_SKINNY_KS_K"))        : 6144;
+    static const int env_gen     = getenv("GGML_MM_SKINNY_GEN")         ? atoi(getenv("GGML_MM_SKINNY_GEN"))         : 0;
+    if (env_ks != 2 && env_ks != 4 && env_ks != 8 && env_ks != 16) {
+        return 0;
+    }
+    const ggml_tensor * s0 = op->src[0];
+    const ggml_tensor * s1 = op->src[1];
+    if (op->op != GGML_OP_MUL_MAT || s1->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    // the q4_0 SoA tile (slices of whole 64-K steps), or the generic tile over the stored SoA formats of the ud line in
+    // mode 2 (slices of whole 256-element superblocks; the route's own gate is GGML_MM_SKINNY_GEN)
+    const bool q4s = s0->type == GGML_TYPE_Q4_0_SOA;
+    const bool gen = !q4s && ggml_metal_mul_mat_skinny_ks_mode() == 2 && env_gen > 0 && s1->ne[1] >= std::max(2, env_gen) &&
+                     (s0->type == GGML_TYPE_Q4_K_SOA || s0->type == GGML_TYPE_Q5_K_SOA || s0->type == GGML_TYPE_IQ4_XS_SOA);
+    if (!q4s && !gen) {
+        return 0;
+    }
+    if (s0->ne[2] != 1 || s0->ne[3] != 1 || s1->ne[2] != 1 || s1->ne[3] != 1) {
+        return 0;
+    }
+    if (s1->ne[1] < 6 || s1->ne[1] > 8 || s0->ne[1] > env_ne01 || s0->ne[1] < env_ne01min || s0->ne[0] < env_k) {
+        return 0;
+    }
+    if (ggml_is_transposed(s0) || ggml_is_transposed(s1) || !ggml_is_contiguous(s1)) {
+        return 0;
+    }
+    // the largest slice count up to the env's that cuts K on the format's block boundary
+    const int64_t step = q4s ? 64 : 256;
+    for (int ks = env_ks; ks >= 2; ks /= 2) {
+        if (s0->ne[0] % (step*ks) == 0 && s0->ne[0]/ks >= env_kmin) {
+            return ks;
+        }
+    }
+    return 0;
+}
+
+size_t ggml_metal_op_mul_mat_extra_splitk(const ggml_tensor * op) {
+    const int ks = ggml_metal_mul_mat_skinny_ks(op);
+    if (ks == 0 || ggml_metal_mul_mat_skinny_ks_mode() != 2) {
+        return 0;
+    }
+    return GGML_PAD((size_t) ks*ggml_nbytes(op), 32);
+}
+
 static bool ggml_metal_mul_mat_soa_w4_rows(int64_t ne01) {
     // GGML_MV_SOA_WL_XL=1 extends the whitelist beyond the six verify projections:
     // the 248320-vocab lm_head (target AND drafter share the shape) and the drafter's
@@ -4225,9 +4288,16 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx, ggml_tensor 
             }
         }
         const bool halfb = halfb_twin != nullptr || halfb_cast;
-        auto pipeline = use_n16    ? ggml_metal_library_get_pipeline_mul_mm_skinny_soa_n16(lib, op) :
-                        repack_soa ? ggml_metal_library_get_pipeline_mul_mm_skinny_soa(lib, op) :
-                                     ggml_metal_library_get_pipeline_mul_mm_skinny(lib, op, use_di, halfb);
+        // GGML_MM_SKINNY_KS: the split-K forms of the stored q4_0 SoA tile (perf/splitk-single-op.md)
+        const bool ks_q4s = stored_soa_skinny && !use_n16;
+        const bool ks_gen = generic_skinny && !repack_soa && !use_di && ggml_metal_is_soa_type(op->src[0]->type);
+        const int ks  = ((ks_q4s || ks_gen) && ne12*ne13 == 1) ? ggml_metal_mul_mat_skinny_ks(op) : 0;
+        const int ksm = ks_gen ? 2 : ggml_metal_mul_mat_skinny_ks_mode();
+        assert(ks == 0 || ksm != 2 || ggml_metal_op_mul_mat_extra_splitk(op) != 0);
+        auto pipeline = ks && ks_q4s ? ggml_metal_library_get_pipeline_mul_mm_skinny_soa_ks(lib, op, ks, ksm) :
+                        use_n16      ? ggml_metal_library_get_pipeline_mul_mm_skinny_soa_n16(lib, op) :
+                        repack_soa   ? ggml_metal_library_get_pipeline_mul_mm_skinny_soa(lib, op) :
+                                       ggml_metal_library_get_pipeline_mul_mm_skinny(lib, op, use_di, halfb, ks);
 
         ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(op->src[1]);
         if (halfb_twin) {
@@ -4283,7 +4353,31 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx, ggml_tensor 
         static const int env_sk_pad = getenv("GGML_MM_SKINNY_SMEM_PAD") ? atoi(getenv("GGML_MM_SKINNY_SMEM_PAD")) : 0;
         ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem + env_sk_pad, 0);
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, ((ne11 + pipeline.nr1 - 1)/pipeline.nr1), ((ne01 + 31)/32), ne12*ne13, 32, 2, 1);
+        if (ks && ksm == 2) {
+            // slices in the grid: partials to the scratch after dst, summed in slice order behind a barrier
+            ggml_metal_buffer_id bid_part = ggml_metal_get_buffer_id(op);
+            bid_part.offs += ggml_nbytes(op) + ggml_metal_op_mul_mat_extra_src1f16(op);
+            assert(ggml_metal_op_mul_mat_extra_splitk(op) != 0);
+
+            ggml_metal_encoder_set_buffer(enc, bid_part, 3);
+            ggml_metal_encoder_dispatch_threadgroups(enc, ((ne11 + pipeline.nr1 - 1)/pipeline.nr1), ((ne01 + 31)/32)*ks, 1, 32, 2, 1);
+
+            ggml_metal_op_concurrency_reset(ctx);
+
+            auto pipeline_cmb = ggml_metal_library_get_pipeline_mul_mm_splitk_combine(lib, ks);
+            const int64_t nd = (int64_t) ne0*ne1;
+            ggml_metal_kargs_cvt_cont cargs = { /*.n =*/ nd };
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline_cmb);
+            ggml_metal_encoder_set_bytes   (enc, &cargs, sizeof(cargs), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_part, 1);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 2);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (nd/4 + 255)/256, 1, 1, 256, 1, 1);
+
+            return 1;
+        }
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, ((ne11 + pipeline.nr1 - 1)/pipeline.nr1), ((ne01 + 31)/32), ne12*ne13, 32, pipeline.nsg, 1);
 
         return 1;
     }

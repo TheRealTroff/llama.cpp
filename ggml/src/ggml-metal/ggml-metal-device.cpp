@@ -734,7 +734,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri(ggml_m
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny(ggml_metal_library_t lib, const ggml_tensor * op, bool di, bool halfb) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny(ggml_metal_library_t lib, const ggml_tensor * op, bool di, bool halfb, int ks) {
     char base[256];
     char name[256];
 
@@ -784,11 +784,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny(gg
     static const int env_gen_probe = getenv("GGML_MM_SKINNY_PROBE") ? atoi(getenv("GGML_MM_SKINNY_PROBE")) : 0;
     const int gen_probe = (env_gen_probe >= 2 && env_gen_probe <= 11) ? env_gen_probe : 0;   // 9-11 = lever probes (half B copy / half accumulators / bit-trick q3_K dequant)   // 2 = cached weights, 3 = no per-k-step barriers, 4-8 = deletion arms (no MMA / no tile loads / no dequant / no A stores / no B staging)
     snprintf(name, 256, "%s%s%s_ne12=%d_r2=%d_r3=%d_bsp=%d%s%s%s_probe=%d%s", base, soa ? "_soa" : "", soa && gen_exact ? "_ex" : "", ne12, r2, r3, env_bsplit, iq4lut == 1 ? "_iq4lut=1" : iq4lut == 2 ? "_iq4lut=2" : iq4lut == 3 ? "_iq4lut=3" : iq4lut == 4 ? "_iq4lut=4" : iq4lut == 5 ? "_iq4lut=5" : iq4lut == 6 ? "_iq4lut=6" : q5k == 1 ? "_q5k=1" : "", kq2 == 1 ? "_kq2=1" : "", q6k == 1 ? "_q6k=1" : "", gen_probe, halfb ? "_hb=1" : "");
+    if (ks > 1) {
+        // GGML_MM_SKINNY_KS: the slice as a grid coordinate (FC_MUL_MM + 17, perf/splitk-single-op.md); unset = the unsplit tile
+        snprintf(name + strlen(name), 256 - strlen(name), "_ks=%d", ks);
+    }
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
+        if (ks > 1) {
+            ggml_metal_cv_set_int16(cv, (int16_t) ks, FC_MUL_MM + 17);
+        }
         ggml_metal_cv_set_bool (cv, soa, FC_MUL_MM + 6);
         ggml_metal_cv_set_int16(cv, (int16_t) gen_probe, FC_MUL_MM + 13);
         ggml_metal_cv_set_bool (cv, halfb, FC_MUL_MM + 15);   // GGML_MM_SKINNY_HALFB: B from the half activation copy
@@ -868,6 +875,56 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny_so
     res.nr1  = 8;
     res.nsg  = 2;
     res.smem = 4096 + 1024;
+
+    return res;
+}
+
+// Split-K forms of the q4_0 SoA skinny tile (GGML_MM_SKINNY_KS, perf/splitk-single-op.md): mode 1 = KS pairs of simdgroups in
+// one threadgroup, mode 2 = the slice is a grid coordinate and kernel_mul_mm_splitk_combine sums the partials
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny_soa_ks(ggml_metal_library_t lib, const ggml_tensor * op, int ks, int mode) {
+    char base[256];
+    char name[256];
+
+    static const int env_bsplit = getenv("GGML_MM_SKINNY_BSPLIT") ? atoi(getenv("GGML_MM_SKINNY_BSPLIT")) : 0;
+
+    snprintf(base, 256, "kernel_mul_mm_skinny_q4_0_soa_ks_%s", ggml_type_name(op->src[1]->type));
+    snprintf(name, 256, "%s_bsp=%d_ks=%d_ksm=%d", base, env_bsplit, ks, mode);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, (int16_t) env_bsplit, FC_MUL_MM + 8);
+        ggml_metal_cv_set_int16(cv, (int16_t) ks,         FC_MUL_MM + 17);
+        ggml_metal_cv_set_int16(cv, (int16_t) mode,       FC_MUL_MM + 18);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = 32;
+    res.nr1  = 8;
+    res.nsg  = mode == 1 ? 2*ks : 2;
+    res.smem = (4096 + 1024)*(mode == 1 ? ks : 1);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_splitk_combine(ggml_metal_library_t lib, int ks) {
+    const char * base = "kernel_mul_mm_splitk_combine";
+    char name[256];
+
+    snprintf(name, 256, "%s_ks=%d", base, ks);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, (int16_t) ks, FC_MUL_MM + 17);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
+    }
 
     return res;
 }
