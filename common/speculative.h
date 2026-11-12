@@ -99,7 +99,8 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 // the whole per-sequence drafter state for a slot save to disk (DFlash: + the sink/window feature ring); the checkpoint
 // stash above is a subset. Falls back to get_state/set_state on drafters without a fuller state.
 bool common_speculative_get_state_full(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
-void common_speculative_set_state_full(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+// false = the state belongs to another drafter and was not taken: the caller must not keep that drafter's KV either
+bool common_speculative_set_state_full(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
 
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);

@@ -181,7 +181,8 @@ struct common_speculative_impl {
     // the checkpoint stash above. DFlash adds its sink+window feature ring, without which a fresh process drafts
     // from a short view until the window refills (the acceptance dip of a deep checkpoint restore).
     virtual bool get_state_full(llama_seq_id seq_id, std::vector<uint8_t> & data) const { return get_state(seq_id, data); }
-    virtual void set_state_full(llama_seq_id seq_id, const std::vector<uint8_t> & data) { set_state(seq_id, data); }
+    // false = the state was made by another drafter and was not taken
+    virtual bool set_state_full(llama_seq_id seq_id, const std::vector<uint8_t> & data) { set_state(seq_id, data); return true; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -972,6 +973,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool evict_first = false;
 
     int32_t ring_row_width = 0; // g rows (n_embd_dec), or raw feature rows (n_embd_enc) when fused
+    static constexpr uint32_t DFLASH_STATE_MAGIC = 0x32524644; // 'DFR2'
 
     struct feat_row {
         llama_pos pos;
@@ -1167,42 +1169,64 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
     }
 
-    // full state (a slot save to disk): magic, ring_row_width, n_embd_dec, ring_pos_last, windowed, the sink rows, the
-    // window rows (pos + ring_row_width floats each). Without the ring a fresh process drafts from a short view.
+    // full state (a slot save to disk): magic, ring_row_width, n_embd_dec, the drafter's size and target layers,
+    // ring_pos_last, windowed, the sink rows, the window rows (pos + ring_row_width floats each). Without the ring a
+    // fresh process drafts from a short view. The rows are target features at the drafter's layers and the drafter
+    // KV saved beside them is this drafter's: another drafter must not take either.
     bool get_state_full(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return false;
         }
         data.clear();
         auto put = [&](const void * src, size_t n) { const auto * b = (const uint8_t *) src; data.insert(data.end(), b, b + n); };
-        const uint32_t magic = 0x47524644; // 'DFRG'
+        const uint32_t magic = DFLASH_STATE_MAGIC;
         const int32_t  rw = ring_row_width, nd = n_embd_dec;
         const int32_t  n_s = (int32_t) ring_sink[seq_id].size(), n_w = (int32_t) ring_win[seq_id].size();
         const llama_pos pl = ring_pos_last[seq_id];
         const uint8_t  wd = windowed[seq_id] ? 1 : 0;
-        put(&magic, 4); put(&rw, 4); put(&nd, 4); put(&pl, sizeof(pl)); put(&wd, 1); put(&n_s, 4); put(&n_w, 4);
+        const uint64_t msz = llama_model_size(llama_get_model(params.ctx_dft));
+        put(&magic, 4); put(&rw, 4); put(&nd, 4);
+        put(&msz, 8); put(&target_layer_ids_n, 4); put(target_layer_ids, target_layer_ids_n * sizeof(int32_t));
+        put(&pl, sizeof(pl)); put(&wd, 1); put(&n_s, 4); put(&n_w, 4);
         for (const auto & fr : ring_sink[seq_id]) { put(&fr.pos, sizeof(fr.pos)); put(fr.row.data(), fr.row.size() * sizeof(float)); }
         for (const auto & fr : ring_win [seq_id]) { put(&fr.pos, sizeof(fr.pos)); put(fr.row.data(), fr.row.size() * sizeof(float)); }
         return true;
     }
 
-    void set_state_full(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+    bool set_state_full(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || data.size() < 4) {
-            return;
+            return false;
         }
         size_t off = 0;
         auto get = [&](void * dst, size_t n) { if (off + n > data.size()) { throw std::runtime_error("dflash state truncated"); } std::memcpy(dst, data.data() + off, n); off += n; };
         try {
             uint32_t magic = 0; int32_t rw = 0, nd = 0, n_s = 0, n_w = 0; llama_pos pl = -1; uint8_t wd = 0;
             get(&magic, 4);
-            if (magic != 0x47524644) {
-                return;
+            // 'DFRG' (before 2026-11-12) did not record the drafter. LLAMA_DRAFT_STATE_LEGACY=1: take it anyway
+            // (the operator knows this drafter made it)
+            static const bool legacy_ok = getenv("LLAMA_DRAFT_STATE_LEGACY") && atoi(getenv("LLAMA_DRAFT_STATE_LEGACY")) != 0;
+            const bool legacy = magic == 0x47524644;
+            if (magic != DFLASH_STATE_MAGIC && !(legacy && legacy_ok)) {
+                LOG_WRN("%s: dflash state without a drafter identity (magic %08x) - ignored\n", __func__, magic);
+                return false;
             }
-            get(&rw, 4); get(&nd, 4); get(&pl, sizeof(pl)); get(&wd, 1); get(&n_s, 4); get(&n_w, 4);
+            get(&rw, 4); get(&nd, 4);
             if (rw != ring_row_width || nd != n_embd_dec) {
                 LOG_WRN("%s: dflash state has row width %d / n_embd_dec %d, this drafter has %d / %d - ignored\n", __func__, rw, nd, ring_row_width, n_embd_dec);
-                return;
+                return false;
             }
+            if (!legacy) {
+                uint64_t msz = 0; uint32_t n_tl = 0;
+                get(&msz, 8); get(&n_tl, 4);
+                std::vector<int32_t> tl(std::min<uint32_t>(n_tl, 64));
+                get(tl.data(), tl.size() * sizeof(int32_t));
+                if (msz != llama_model_size(llama_get_model(params.ctx_dft)) || n_tl != target_layer_ids_n ||
+                        !std::equal(tl.begin(), tl.end(), target_layer_ids)) {
+                    LOG_WRN("%s: dflash state was made by another drafter (size %" PRIu64 ", %u target layers) - ignored\n", __func__, msz, n_tl);
+                    return false;
+                }
+            }
+            get(&pl, sizeof(pl)); get(&wd, 1); get(&n_s, 4); get(&n_w, 4);
             std::vector<feat_row> sink((size_t) n_s);
             std::deque<feat_row>  win;
             for (auto & fr : sink) { fr.row.resize(rw); get(&fr.pos, sizeof(fr.pos)); get(fr.row.data(), (size_t) rw * sizeof(float)); }
@@ -1213,9 +1237,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             windowed[seq_id]      = wd != 0;
             SPC_DBG("restored dflash state for seq %d: sink=%d window=%d pos_last=%d windowed=%d\n",
                     (int) seq_id, n_s, n_w, (int) pl, (int) wd);
+            return true;
         } catch (const std::exception & e) {
             LOG_WRN("%s: %s - drafter state not restored\n", __func__, e.what());
         }
+        return false;
     }
 
     void ring_push(llama_seq_id seq_id, llama_pos pos, const float * row) {
@@ -3200,13 +3226,15 @@ bool common_speculative_get_state_full(common_speculative * spec, llama_seq_id s
     return false;
 }
 
-void common_speculative_set_state_full(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data) {
+bool common_speculative_set_state_full(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data) {
     if (spec == nullptr) {
-        return;
+        return true;
     }
+    bool ok = true;
     for (auto & impl : spec->impls) {
-        impl->set_state_full(seq_id, data);
+        ok = impl->set_state_full(seq_id, data) && ok;
     }
+    return ok;
 }
 
 void common_speculative_print_stats(const common_speculative * spec) {
