@@ -247,7 +247,25 @@ Against the memory rate (`census-groups.py`, group walls from `GGML_METAL_PROFIL
 
 Per call, q4 width 8 -> 16: the 5120x17408 pair 554 -> 930 us (1.68x), 17408x5120 350 -> 531 (1.52x), 6144x5120 138 -> 196 (1.41x), the vocab head 3.78 -> 6.39 ms (1.69x), attention 359 -> 766 us (2.13x; floor / wall 0.10 -> 0.05, compute-bound), 595 plain conv-state copies per round at 5 us (3.0 ms; 48 convs absorb 8 each).
 
-Reading: **the wide round is the matmuls (two thirds of it) and they are no longer near the memory rate.** At width 8 the tile streams weights at 130-190 GB/s; the 16-column tile reads the same bytes at 94-114 GB/s because it does twice the arithmetic per byte. Nothing beside it is a cheap win (attention +6.7 ms, state copies + conv +5, GDN +3.8). On ud the generic tile at 16 columns runs at 37-63 GB/s: a ud 16-column tile at q4's efficiency would take the ud wide round from ~365 to roughly 250 ms. The per-kernel layer (instruction counts, spill, stall) for q4 width 16 is queued.
+Reading: **the wide round is the matmuls (two thirds of it) and they are no longer near the memory rate.** At width 8 the tile streams weights at 130-190 GB/s; the 16-column tile reads the same bytes at 94-114 GB/s because it does twice the arithmetic per byte. Nothing beside it is a cheap win (attention +6.7 ms, state copies + conv +5, GDN +3.8). On ud the generic tile at 16 columns runs at 37-63 GB/s: a ud 16-column tile at q4's efficiency would take the ud wide round from ~365 to roughly 250 ms. ~~The per-kernel layer is queued.~~
+
+**The per-kernel layer** (`kernel-census.sh`, `CENSUS_DECODE_WMAX=16`, snapshot `kvquant-experiments/census/census-nov12-w16-q4-dec/`; 14 of 16 rows captured - the GDN row partial, CPY has no case filter; perf cases at 16 columns added in `5db61e70f`):
+
+| row | kernel | ms / round | us / call | TFLOPS | x roof | instr / GFLOP | issue / stall | regs | spill |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| 5120x17408 | `mul_mm_skinny_q4_0_soa_n16_f32` | 63.0 | 492 | 5.63 | 1.24 | 6.54 | 93 / 7 | 64 | 0 |
+| 17408x5120 | same | 34.0 | 531 | 5.23 | 1.33 | 5.10 | 87 / 13 | 64 | 0 |
+| 5120x10240 | same | 14.2 | 295 | 5.47 | 1.27 | 6.54 | 91 / 9 | 64 | 0 |
+| 6144x5120 | same | 12.5 | 196 | 5.13 | 1.36 | 5.13 | 87 / 13 | 64 | 0 |
+| 5120x6144 | same | 9.4 | 196 | 5.01 | 1.39 | 5.84 | 88 / 12 | 64 | 0 |
+| vocab head 5120x248320 | same | 6.4 | 6377 | 6.20 | 1.12 | 4.68 | 97 / 3 | 64 | 0 |
+| attention, 16 rows, kv 8448 | `flash_attn_ext_qtnw_turbo4_dk256_dv256` | 6.6 + 5.8 | 769-778 | 4.4-4.5 | 1.54-1.58 | 2.8-3.4 | 84 / 16 | 96 | 32 B |
+| 5120x48 (GDN a/dt) | `mul_mm_skinny_q4_0_f32` | 6.8 | 71 | 0.12 | 59x floor | 4.98 | 19 / 81 | 61 | 0 |
+| conv, 19 rows | `ssm_conv_f32_f32_rows` | 3.1 | 65 | | 8.8x floor | | 99 / 1 | 21 | 0 |
+
+The fused tile is **issue-bound (87-97% of its time issuing, 3-13% stalled), spill-free at 64 registers, and already at 5.0-6.2 TFLOPS: 12-39% over the matmul roof.** It spends 1.7-2.3x the instructions per GFLOP of the best matmul kernel (the dequantization is amortized over 16 columns, not 512). If every tile row reached the roof the round would lose about 25 of its 217 ms: **~12% is the ceiling of tuning this tile**; a real pass would get a fraction. The attention kernel at 16 rows is the only spiller (32 B) and sits 1.55x over its roof, on 12 ms.
+
+
 
 **A profiler defect found on the way (`7f68bd448`):** `GGML_METAL_PROFILE=1` stopped ENCODING a command buffer after 2048 ops (its sample buffer's capacity), so the rest of the range never ran - garbage text at verify width 16, where a command buffer passes that. Sample buffers are chained now. `metalprof-buckets.py` takes `CENSUS_DECODE_WMAX=16` (the decode / prefill split was a fixed 8 columns; `census-groups.py` and `kernel-census.py` follow it).
 
