@@ -157,6 +157,24 @@ Device Utilization - treat it as a specimen, not an emergency, unless it goes to
 [K,T,S] fold and the GGML_MM_F16B scratch). Single-sequence graphs never fold, so a one-slot
 mint cannot see this class: every gate of a scratch-taking route needs a multi-slot arm.
 
+It happened a third time on 2026-11-12 (split-K partials, `perf/splitk-single-op.md` section 10): the branch was priced and
+parked on one-slot gates only, and the first multi-slot run after the merge gave garbage on ud and a hang on q4. What made
+the hunt ten minutes instead of an afternoon, and what to check when adding such a route:
+
+- **Read the guard's graph dump for a 3D `src1` first.** `grep MUL_MAT` on the dump: a row like
+  `src0=q4_0_soa[6144 5120] src1=f32[6144 3 2 1]` is a folded op. Then compare what the alloc query does with the graph's
+  3D node against what the encoder does with the fold (`ggml_metal_op_mul_mat` passes `&dstf` to `_impl`).
+- **An encode-side assert on the alloc query proves nothing.** `assert(extra_xxx(op) != 0)` inside `_impl` asks about the
+  fold - the encoder's own view - and passes by construction; release builds drop it anyway. The alloc query itself must
+  fold (`ggml_metal_mul_mat_soa_folds` / `ggml_metal_mul_mat_fold`), as `ggml_metal_op_mul_mat_extra_src1f16` does.
+- **The multi-slot gate goes in the take-up list of any parked kernel route**, next to the kernel suite and the pinned
+  round, and it runs BEFORE the mint (the mint's multi-slot arm would have caught it an hour later, mid-mint).
+- **A gate must fail on missing rows.** `run-vision-multislot.sh` printed PASS over zero concurrent rows while the q4
+  server was hung (no sync guard in that harness, 1800 s driver timeout per phase). Both fixed 2026-11-12; when a gate
+  takes an hour that normally takes five minutes, read its results file before its verdict.
+- The process does not crash: no CPU thread touches the bad address. The symptom is garbage (the scratch landed on live
+  tensors) or a never-launched command buffer (past the buffer), per line and per layout - the two lines showed one each.
+
 ## After the fix
 
 Gate the configurations that showed each symptom (unequal prompts, equal prompts, the KV type
