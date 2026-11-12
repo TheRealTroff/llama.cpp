@@ -487,6 +487,17 @@ struct server_slot {
             req_idx++; replay_pos = 0;
         }
 
+        // the largest verify depth the controller may pick that is <= cap; cap itself when there is none
+        // (pick() then verifies the whole block). LLAMA_SPEC_EV_SNAP=0 keeps the cap as given.
+        int snap(int cap) const {
+            static const bool env_snap = !getenv("LLAMA_SPEC_EV_SNAP") || atoi(getenv("LLAMA_SPEC_EV_SNAP")) != 0;
+            if (!env_snap) return cap;
+            for (int k = std::min(cap, (int) KMAX); k >= 1; --k) {
+                if (widths[k]) return k;
+            }
+            return cap;
+        }
+
         int block() const {
             int rb, rk;
             if (replay_next(rb, rk)) return std::max(1, std::min(b_max, rb));
@@ -4051,11 +4062,14 @@ private:
         // LLAMA_SPEC_SLOT_BUDGET_WIDE: the budget from 4 generating slots on (default = the budget).
         // With GGML_MM_SKINNY_N16=1 (fused 16-column SoA tile) 16 pays at 4+ slots and loses at 2-3.
         static const int spec_slot_budget_wide = getenv("LLAMA_SPEC_SLOT_BUDGET_WIDE") ? atoi(getenv("LLAMA_SPEC_SLOT_BUDGET_WIDE")) : spec_slot_budget;
+        // LLAMA_SPEC_SLOT_BUDGET_WIDE_FROM (default 4): the generating-slot count from which the wide budget applies
+        // (perf/ud-skinny-n16.md: with the ud 16-column tile 3 slots at depth 3 beat depth 1).
+        static const int spec_slot_budget_wide_from = getenv("LLAMA_SPEC_SLOT_BUDGET_WIDE_FROM") ? atoi(getenv("LLAMA_SPEC_SLOT_BUDGET_WIDE_FROM")) : 4;
         // LLAMA_SPEC_EV=1: expected-value verify depth from the drafter's confidence (spec_ev_t above)
         static const bool env_spec_ev = getenv("LLAMA_SPEC_EV") ? atoi(getenv("LLAMA_SPEC_EV")) : 0;
         int n_gen = 0;
         iterate(slots, [&](server_slot & slot) { if (slot.state == SLOT_STATE_GENERATING) n_gen++; });
-        const int spec_slot_budget_cur = n_gen >= 4 ? spec_slot_budget_wide : spec_slot_budget;
+        const int spec_slot_budget_cur = n_gen >= spec_slot_budget_wide_from ? spec_slot_budget_wide : spec_slot_budget;
 
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
@@ -4103,7 +4117,12 @@ private:
                 }
 
                 if (spec_slot_budget_cur > 0 && n_gen > 1 && n_draft_max > 0) {
-                    n_draft_max = std::min(n_draft_max, std::max(0, spec_slot_budget_cur / n_gen - 1));
+                    int cap = std::max(0, spec_slot_budget_cur / n_gen - 1);
+                    // the controller verifies only its own widths: a cap between two of them drafts tokens it never verifies
+                    if (env_spec_ev) {
+                        cap = slot.spec_ev.snap(cap);
+                    }
+                    n_draft_max = std::min(n_draft_max, cap);
                 }
 
                 if (n_draft_max > 0) {
