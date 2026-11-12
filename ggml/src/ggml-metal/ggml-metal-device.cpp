@@ -2217,7 +2217,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
     }
     // the 24-row tile's register head is its own knob (three query tiles per dim tile): GGML_FA_Q24_QR
     static const int fa_q24_qr = getenv("GGML_FA_Q24_QR") != nullptr ? atoi(getenv("GGML_FA_Q24_QR")) : -1;
-    if (fa_q24_qr >= 0 && (nqptg == 24 || nqptg == 16) && ggml_metal_flash_attn_ext_q24(op, gqa_heads) > 0) {
+    if (fa_q24_qr >= 0 && (nqptg == 24 || nqptg == 16 || nqptg == 32) && ggml_metal_flash_attn_ext_q24(op, gqa_heads) > 0) {
         qr = std::min(fa_q24_qr, dk/8);
     }
 

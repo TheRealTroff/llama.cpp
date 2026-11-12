@@ -5658,8 +5658,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             static const int env_fa_q24_tile = getenv("GGML_FA_Q24_TILE") ? atoi(getenv("GGML_FA_Q24_TILE")) : 24;
             static const int env_fa_q24_rem  = getenv("GGML_FA_Q24_REM")  ? atoi(getenv("GGML_FA_Q24_REM"))  : 0;
             const int32_t rows = ne01*gqa_heads;
-            int32_t n24 = 0, n16 = 0, n8 = 0, rem = rows;
-            if (env_fa_q24_tile == 16) {
+            int32_t n32 = 0, n24 = 0, n16 = 0, n8 = 0, rem = rows;
+            if (env_fa_q24_tile == 32 && rows % 32 == 0) {
+                n32 = rows/32; rem = 0; // probe: width 16 = 96 rows = three 32-row tiles (constant table, no K scratch)
+            } else if (env_fa_q24_tile == 16) {
                 n16 = rows/16; rem = rows%16;
                 if (rem > 8) { n16++; rem = 0; }
             } else {
@@ -5672,17 +5674,18 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             }
             n8 = (rem + OP_FLASH_ATTN_EXT_NQPSG - 1)/OP_FLASH_ATTN_EXT_NQPSG;
 
-            const int32_t kinds[3] = { 24, 16, OP_FLASH_ATTN_EXT_NQPSG };
-            const int32_t counts[3] = { n24, n16, n8 };
+            const int32_t kinds[4] = { 32, 24, 16, OP_FLASH_ATTN_EXT_NQPSG };
+            const int32_t counts[4] = { n32, n24, n16, n8 };
             int32_t row0 = 0;
-            for (int t = 0; t < 3; ++t) {
+            for (int t = 0; t < 4; ++t) {
                 if (counts[t] == 0) {
                     continue;
                 }
                 const int32_t q_t   = kinds[t];
-                const int32_t nsg_t = q_t == 24 ? nsg : q_t == 16 ? 8 : 4;
+                const int32_t nsg_t = q_t == 24 ? nsg : (q_t == 16 || q_t == 32) ? 8 : 4;
+                const int     is_q_t = q_t == 32 ? 0 : is_q;
                 const int     or_t  = q_t != OP_FLASH_ATTN_EXT_NQPSG ? 1 : 0;
-                const size_t smem_t = GGML_PAD((q_t*(ne00 + (or_t ? 0 : 2*GGML_PAD(ne20, 64)) + 2*(2*ncpsg)) + is_q*(16*32*nsg_t))*(sizeof(float)/2), 16);
+                const size_t smem_t = GGML_PAD((q_t*(ne00 + (or_t ? 0 : 2*GGML_PAD(ne20, 64)) + 2*(2*ncpsg)) + is_q_t*(16*32*nsg_t))*(sizeof(float)/2), 16);
 
                 args.iqr_off = row0;
 

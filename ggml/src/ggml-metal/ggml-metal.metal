@@ -15111,8 +15111,11 @@ kernel void kernel_flash_attn_ext(
             break;
         case 8:
             if constexpr (Q == 32) {
-                // the 32-row prefill tile (exp/fa-prefill-200k): gqah 1, nsg 8
-                kernel_flash_attn_ext_impl<FWD_TMPL, 1, 8, QT, TRM, VU, LD, OR>(FWD_ARGS);
+                // the 32-row prefill tile (exp/fa-prefill-200k): gqah 1, nsg 8; gqah 6 = the width-16 decode probe (GGML_FA_Q24_TILE=32)
+                switch (FC_flash_attn_ext_gqa_heads) {
+                    case 6: kernel_flash_attn_ext_impl<FWD_TMPL, 6, 8, QT, TRM, VU, LD, OR>(FWD_ARGS); break;
+                    default: kernel_flash_attn_ext_impl<FWD_TMPL, 1, 8, QT, TRM, VU, LD, OR>(FWD_ARGS); break;
+                }
             } else if constexpr (QT && is_same<kd4x4_t, block_turbo4_0>::value) {
                 // the Turbo4 TR form runs its 16-row tile at decode too (GGML_FA_Q16_DEC, perf/ud-model.md step 16 B):
                 // two 16-row threadgroups over the GQA-packed rows instead of three 8-row ones
