@@ -33,6 +33,30 @@ one level down, and it bit the `GGML_MV_EXT_V2` work on 2026-08-22.
 
 ## The prod pick
 
+**2026-11-12 (owner: "1-3 but hold the mints for now. I want you to have a look at the wide attention first"): THE PICK'S DRAFTER
+IS DSpine - NOT MINTED.** Every t/s record and every controller-arm reference below this entry is DFlash2's until a mint runs.
+(1) **Manifest (`perf/pick.sh`, prod `09b94f141`)**: `PICK_DRAFTER` = `Qwen3.8-27B-DSpine-b16-pureQ4_0-SOA-V1-FOLD-UD.gguf` on both
+lines, `LLAMA_DRAFT_WINDOW=8192` (was 1024), `LLAMA_DRAFT_EVICT_FIRST=1` (new: the windowed drafter cache is no longer rebuilt per
+request). Controller widths {3,7} unchanged. Why: +4.5% ud / +4% q4 over DFlash2 under the controller on the session replay
+(thinking on, two passes), evict-first +2.8% more on ud. Record and gates: `perf/dspine.md`, section "Adoption".
+(2) **Gates run instead of a mint** (binary 11-12 10:44): pinned depth 3 at 8K = the records on both lines (q4 `86213d038a29`, ud
+`ce826d8a3cbd`); slot save/restore == in-process reuse on both lines; prefix saves made by the server, 12 arms identical to their
+fresh references (ud); multi-slot short + long PASS on ud, on q4 every deterministic phase PASS and the mixed-phase coordinator
+text moved with the drafter (`64a49312d01f` -> `eeffe5ac0857`, x3; reference updated in `run-multislot-gate.sh`; DFlash2 on the
+same build still gives the old one, evict-first on or off).
+(3) **Slot saves know their drafter now.** The two drafters tap different target layers at the same row width, so an old save's
+drafter sidecars were accepted silently by the other drafter. The ring state carries the drafter's size and layers (`'DFR2'`), a
+foreign or pre-identity state is dropped with a warning (cold drafter, target state intact), a prefix save's `.meta` names the
+drafter. `LLAMA_DRAFT_STATE_LEGACY=1` takes a pre-identity state - **needed by any DFlash2 arm that restores `slots/ud-200k` or
+`ud-8k*`**. The live `slots/serve-*` prefix saves re-make themselves on first use (about 1 GB each at the 8192 window, was ~0.45).
+(4) **The per-op profiler fix is on prod** (`7f68bd448` in the merge: `GGML_METAL_PROFILE=1` stopped encoding after 2048 ops per
+command buffer - wrong text at verify width 9 and up, and a profile of a different computation).
+(5) **The wide attention** (`perf/fa-w16-gqa.md`): at verify widths 9-16 the decode FA was on the plain 8-row route, 12 KV passes
+per KV head where the 24-row GQA tile needs 4. `GGML_FA_GQA_WMAX=16` (no kernel change, bitwise identical on 4915/4915 seeded
+dumps per line) takes 14% (q4) / 19.5% (ud) off the call at 200K; the ud 200K width-16 round goes 635 -> 584 ms, same text. At
+200K attention is 44% of that round (6% at 8K). **`proposed` in the manifest, not picked** - the pick has no width above 8 today.
+A 32-row plan (3 passes) is built and refuted on `exp/fa-w16-gqa`.
+
 **2026-11-11 (owner: "The fix is a no-brainer"; "Yes" to a thinking-on arm; "I would *love* to have a number where the thinking
 about how to summarize the C++ code is included"): two prod changes, no pick change.**
 (1) **`GGML_SSM_CONV_WB` conv-carry fix on prod (`7d72a559c`, picked from `exp/dspine`)**: draft depth 8 and up gave wrong text
