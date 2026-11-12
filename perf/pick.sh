@@ -83,7 +83,8 @@ PICK_MANIFEST=(
   # --- prefill numerics ---
   "GGML_MM_ACC_HALF=1|NUM-PP|q4|pick|kldacch-aug28: mean KLD 0.054->0.060 (+11.8%), same-top -0.86 pt; ON UD -2.51 pt (ud-model.md step 4) - q4 only"
   # --- speculation side ---
-  "LLAMA_DRAFT_WINDOW=1024|SPEC|both|pick|draft-sink-window.md (acceptance improves; sha canonical)"
+  "LLAMA_DRAFT_WINDOW=8192|SPEC|both|pick|dspine.md (ADOPTED 2026-11-12 with the DSpine drafter, owner: '1-3 but hold the mints for now' - NOT MINTED; DSpine's trained window: 4.44 vs 4.19 committed per round at pinned depth 7 against 1024 on the session replay; the feature ring is 845 MB per slot at 8192 against 111 MB, a slot save's sidecars 1.27 GB; was 1024 with DFlash2, draft-sink-window.md)"
+  "LLAMA_DRAFT_EVICT_FIRST=1|SPEC|both|pick|dspine.md (ADOPTED 2026-11-12, same owner line - NOT MINTED; the windowed drafter cache evicts before it injects, so it is never rebuilt per request: 0.52 s per request at window 8192, 0.065 s at 1024; +2.8% on the ud session replay under the controller; slot save/restore == in-process reuse on both lines)"
   "LLAMA_SPEC_EV=1|SPEC|both|pick|spec-verify-narrow.md section 10 (owner 2026-09-17: 'time we flipped the switch'): the expected-value verify-depth controller, hybrid block rule, verify widths {3,7} only (the width-4..6 picks returned nothing on free-form and the width-1..2 picks lose; run-specev-tax.sh); q4 corpus +10.7% (math +25%, JSON +35%, free-form -7..+3%), the decode-kernel union priced pairwise at every width (q4 widths 6-8 = 9e-6 / 99.976%, q4-decode-kld.md); block cap PICK_DEPTH_EV=7; a SPEC lineage: free-form shas fork at the width crossings"
   "LLAMA_SPEC_EV_WIDTHS=3,7|SPEC|both|pick|spec-verify-narrow.md section 10 (the tax diagnosis: hybrid +7.9% -> widths {3,7} +10.7% on the q4 corpus)"
   # PICKED ON UD 2026-09-25 (owner: "I want all three"), the two `both` lines above; PICK_DEPTH_EV=7 now applies to the ud arms
@@ -133,7 +134,10 @@ PICK_MODEL_Q4=/Users/troff/play/Qwen3.8-27B-uniform-Q4_0-SOA-V1.gguf
 # (`llama-gguf-repack --head`, ud-soa-head.md): pairwise decode KLD vs the native head < 5e-7 mean at widths 1/2/4/5/8,
 # corpus +0.8% under the controller, texts unchanged. V2 = `--reverse` V3 + a plain repack.
 PICK_MODEL_UD=/Users/troff/play/Qwen3.8-27B-UD-Q4_K_M-SOA-V3.gguf
-PICK_DRAFTER=${PICK_DRAFTER:-/Users/troff/play/Qwen3.8-27B-DFlash2-pureQ4_0-SOA-V1.gguf}  # override = a drafter experiment, never a pick measurement
+# DSpine since 2026-11-12 (owner: '1-3 but hold the mints for now'; perf/dspine.md): tencent/Qwen3.8-27B-DSpine-b16 requantized
+# pure Q4_0, SoA repack, folded lattice from the ud head (used on both lines). +4.5% ud / +4% q4 over DFlash2 under the
+# controller on the session replay. NOT MINTED. Before: Qwen3.8-27B-DFlash2-pureQ4_0-SOA-V1.gguf (with LLAMA_DRAFT_WINDOW=1024)
+PICK_DRAFTER=${PICK_DRAFTER:-/Users/troff/play/Qwen3.8-27B-DSpine-b16-pureQ4_0-SOA-V1-FOLD-UD.gguf}  # override = a drafter experiment, never a pick measurement
 PICK_DEPTH=${PICK_DEPTH:-3}  # DFlash depth of a fixed-depth line (verify width 4, Turbo4's best width)
 PICK_DEPTH_EV=${PICK_DEPTH_EV:-7}  # the block cap of a line that picks the LLAMA_SPEC_EV controller (verify widths up to 8)
 # PICK_SPEC_EV=0 leaves the controller's flags out of PICK_ENV and keeps PICK_DEPTH: the fixed-depth arm of a

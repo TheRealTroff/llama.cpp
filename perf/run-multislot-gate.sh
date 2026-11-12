@@ -55,7 +55,8 @@ rc_short=$prc
 #       coordinator differs from the old route's row (cf057877480d -> ef89fa0c0a9c), the executors' mix texts held
 if [ "${LONG:-0}" = 1 ]; then
   case "$LINE" in
-    q4) REF_LONG="${REF_LONG_Q4:-execs:1:67b0b590dd7b execs:2:d5fa80109900 execs:3:eae23bbebec0 solo:0:d0d8cd0eb2d8 mix:0:64a49312d01f mix:1:67b0b590dd7b mix:2:d5fa80109900 mix:3:eae23bbebec0}" ;;   # execs 1-3 = the mix shas since 2026-09-24 evening (GGML_FA_GQA_WMIN=1 puts the executors-alone width-2 calls on the tile at every extent; before, KVMIN=8192 kept them on the vec kernel and their text differed from the mix phase)
+    q4) REF_LONG="${REF_LONG_Q4:-execs:1:67b0b590dd7b execs:2:d5fa80109900 execs:3:eae23bbebec0 solo:0:d0d8cd0eb2d8 mix:0:eeffe5ac0857 mix:1:67b0b590dd7b mix:2:d5fa80109900 mix:3:eae23bbebec0}" ;;   # execs 1-3 = the mix shas since 2026-09-24 evening (GGML_FA_GQA_WMIN=1 puts the executors-alone width-2 calls on the tile at every extent; before, KVMIN=8192 kept them on the vec kernel and their text differed from the mix phase)
+    # q4 mix:0 = eeffe5ac0857 since 2026-11-12 (the DSpine drafter: x3 stable, every other phase unchanged; with PICK_DRAFTER=DFlash2 and LLAMA_DRAFT_WINDOW=1024 it is still 64a49312d01f, evict-first on or off - perf/dspine.md "Adoption"). Not minted.
     ud) REF_LONG="${REF_LONG_UD:-execs:1:36529d9fb3fe execs:2:039bf7ad9b41 execs:3:9c7f73d13fb8 solo:0:d6c3f3372554 mix:0:ef89fa0c0a9c mix:1:36529d9fb3fe mix:2:039bf7ad9b41 mix:3:9c7f73d13fb8}" ;;
   esac
   export TAG="$TAG-long" KV=turbo4 PHASES=execs,solo,mix EXEC_ROUNDS=1 NPRED_EXEC=100 NPRED_SOLO=32 NPRED_MIX=200 \

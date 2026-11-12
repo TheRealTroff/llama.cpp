@@ -1,6 +1,8 @@
 # DSpine drafter (tencent/Qwen3.8-27B-DSpine-b16) on the fork (2026-11-11, owner: "I would like to try this ... I would rather you wrote the new code")
 
-Status, 2026-11-11 evening (supersedes the line struck below): **PORTED on `exp/dspine`, lossless at every depth 1..15, and on the agent session with thinking on it reproduces the model card: at equal depth it is level with DFlash2 (4.19 vs 4.12 committed per round at depth 7), at the full block with its trained 8192 window +23% (5.07 vs 4.12; the card's agent rows: +15..+31%). It is not faster here because a width-16 round costs ~400 ms against 163 ms at width 8: pinned depth 15 runs at 12.7 t/s against 25.6. Priced: tuned width 9..16 kernels on the existing slope (273 ms) and a PERFECT per-round depth choice = about +10% over DFlash2's perfect choice on that session; a real controller keeps a fraction. The conv-carry fix is on prod (`7d72a559c`). A second defect of this port (a causal drafter aborted at the first window re-injection) is fixed (`5a466a314`). Section "The session replay" below; open items at the end.**
+Status, 2026-11-12 afternoon: **ADOPTED as the pick's drafter on both lines, NOT MINTED (owner: "1-3 but hold the mints for now"). The manifest (`perf/pick.sh`) names the Q4_0 SoA DSpine file, `LLAMA_DRAFT_WINDOW=8192` and `LLAMA_DRAFT_EVICT_FIRST=1`; the controller's widths stay {3,7}. Gates run without a mint: slot save/restore == in-process reuse on both lines, prefix saves made by the server (ud), multi-slot short + long on both lines (one q4 mixed-phase text moved with the drafter, reference updated). A slot-save defect found on the way is fixed: the drafter sidecars now record their drafter and a foreign one is dropped. Section "Adoption" at the end. Everything below is the record that led here.**
+
+Status, 2026-11-11 evening (supersedes the line struck below; superseded by the line above): **PORTED on `exp/dspine`, lossless at every depth 1..15, and on the agent session with thinking on it reproduces the model card: at equal depth it is level with DFlash2 (4.19 vs 4.12 committed per round at depth 7), at the full block with its trained 8192 window +23% (5.07 vs 4.12; the card's agent rows: +15..+31%). It is not faster here because a width-16 round costs ~400 ms against 163 ms at width 8: pinned depth 15 runs at 12.7 t/s against 25.6. Priced: tuned width 9..16 kernels on the existing slope (273 ms) and a PERFECT per-round depth choice = about +10% over DFlash2's perfect choice on that session; a real controller keeps a fraction. The conv-carry fix is on prod (`7d72a559c`). A second defect of this port (a causal drafter aborted at the first window re-injection) is fixed (`5a466a314`). Section "The session replay" below; open items at the end.**
 
 ~~Status: **PORTED on `exp/dspine` (worktree `~/play/llama.cpp-dspine`), runs on both lines, output = the no-speculation text at every depth 1..15. First acceptance numbers are in (eight cold prompts, one run): at equal depth DSpine sits a few percent UNDER DFlash2, its gain is the block past 7, and that block is not worth its round today (width 9..16 costs a flat ~300 ms against 144 ms at width 8). A prod defect found on the way is fixed on this branch (`d9006a401`, below) and is the owner's to pick onto prod. Nothing merged. Open items at the end.**~~ (the equal-depth deficit is a property of the short thinking-off prompts, not of the drafter)
 
@@ -279,3 +281,47 @@ Turn 2 (context 1580 > sink 64 + window 1024): `init: sequence 0 positions are n
 2. Fidelity against Tencent's runner (above).
 3. ~~`d9006a401` onto prod~~ DONE 2026-11-11 (`7d72a559c`, full gate both lines + q4 replay gate; prod README 2026-11-11 entry).
 4. If DSpine stays: the controller's widths and cost table re-priced for it ({3,7} was fitted to DFlash2), a pure-Q4_0 SoA drafter file against the published Q4_K_M (drafter rows at K-quant routes), the bridge's small ops censused and fused, the converter path, the drafter window re-priced (8192 as trained: +5% committed per round at depth 15 on the session, +1.6 ms drafter; depth 7 and DFlash2 at 2048 not measured).
+
+## Adoption (2026-11-12, owner: "1-3 but hold the mints for now")
+
+1 = DSpine as the drafter, 2 = evict-first gated and adopted, 3 = the profiler fix on prod. `exp/dspine` merged to prod (`50c5b5f3a`), then this section's commits. **No mint has run: the references of the controller arms and the t/s record are still DFlash2's.**
+
+**The manifest.** `PICK_DRAFTER` = `Qwen3.8-27B-DSpine-b16-pureQ4_0-SOA-V1-FOLD-UD.gguf` (both lines; the folded table is from the ud head), `LLAMA_DRAFT_WINDOW=8192` (was 1024), `LLAMA_DRAFT_EVICT_FIRST=1` (new). `LLAMA_SPEC_EV_WIDTHS=3,7` and `PICK_DEPTH_EV=7` unchanged: the block of 16 is not used past depth 7 (the deep tier is parked on `exp/dspine-ev15`). Back to the old drafter for an A/B: `PICK_DRAFTER=<DFlash2 file>` plus `UNSET_ENV="LLAMA_DRAFT_WINDOW LLAMA_DRAFT_EVICT_FIRST"` and `LLAMA_DRAFT_WINDOW=1024` in the environment (the harnesses that take `UNSET_ENV`), or `EXTRA_ENV` after the pick env.
+
+**What the window costs.** The feature ring is 8256 rows x 25600 floats = **845,447,481 bytes per slot** (the size of a saved `.spec`; 111 MB at window 1024), the drafter's KV 168 MB. A slot save's sidecars are 1.27 GB against ~0.43 GB; a prefix save made by the server is 0.4-1.3 GB (the seven saves of the prefix gate: 6.1 GB; the live `slots/serve-*` directories hold 2.3 GB each today). A layer save writes the whole ring too.
+
+**A defect found by the restore gate: the sidecars did not know their drafter.** DFlash2 taps target layers {6,20,34,48,62}, DSpine {2,17,32,47,62}, both at row width 25600 and the same KV shape. A DFlash2-era `.spec` passed the only check there was (row width) under DSpine and would have fed it features of the wrong layers, with DFlash2's KV from the `.dft` beside it: harmless to the text, a silent acceptance loss for as long as those rows stay in the window. Fixed (`6c43e4ea8` + the commit of this section):
+- the ring state's header is now `'DFR2'` + `llama_model_size` of the drafter + its target layers; on a mismatch, or on an old `'DFRG'` state, `common_speculative_set_state_full` returns false and the server clears the drafter KV and says so (`the drafter sidecars belong to another drafter - ignored`). The target state and the checkpoints are still restored; the drafter starts cold.
+- `LLAMA_DRAFT_STATE_LEGACY=1` takes a `'DFRG'` state: every save made before today is DFlash2's (`slots/ud-200k`, `ud-8k*`), and a DFlash2 arm that restores one needs it to reproduce its record.
+- a prefix save's `.meta` identity now names the drafter file and its size, so `LLAMA_PREFIX_AUTO` skips the old saves and writes new ones (same names) instead of restoring them with a cold drafter. **The live `slots/serve-q4` and `slots/serve-ud` saves are DFlash2's: under the new pick each prefix is prefilled cold once and re-saved.**
+
+| restore (8K benchprompt, Turbo4, pinned depth 3, `slotid-nov12-*`) | drafter state | acc | sha |
+|---|---|--:|---|
+| ud, DSpine: fresh / in-process reuse / restore | restored | 77.4 / 77.4 / 77.4% | `ce826d8a3cbd` x3 |
+| q4, DSpine: fresh / in-process reuse / restore | restored | 67.0 / 67.0 / 67.0% | `86213d038a29` x3 |
+| ud, the DSpine save under DFlash2 | foreign, dropped | 69.9% | `d180ae89f168` |
+| ud, a pre-identity DFlash2 save under DSpine | no identity, dropped | 70.7% | `ce826d8a3cbd` |
+| ud, the same save under DFlash2 | no identity, dropped | 69.9% | `d180ae89f168` |
+| ud, the same save under DFlash2, `LLAMA_DRAFT_STATE_LEGACY=1` | restored | 72.3% | `ce826d8a3cbd` |
+| q4, the DSpine save under DFlash2 | foreign, dropped | 58.5% | `86213d038a29` |
+
+`d180ae89f168` is the ud line's other known text of this prompt (the Turbo4 300 controller arm's record): a cold DFlash2 drafter at pinned depth 3 lands on it. Not looked into; it is the reason the saves carry the drafter state at all.
+
+**Gates under the new manifest** (binary of this section's commit, no mint):
+- Slot save/restore: the table above, both lines.
+- Prefix saves made by the server (`run-prefix-auto-gate.sh`, ud, `PHASES="refs make restart"`, `prefix-auto-nov12-ud`): 12 restored or resumed arms, every one identical to its fresh reference in tokens with max |dlogprob| 0.0000.
+- Multi-slot (`run-multislot-gate.sh LONG=1`, `msgate-nov12-dspine-*`): ud short and long PASS on every reference. q4 short PASS; q4 long: executors alone, solo and the three executors of the mixed phase on their references, **the coordinator's mixed-phase text moved `64a49312d01f` -> `eeffe5ac0857`, the same in three runs.** Isolated on this build: DFlash2 + window 1024 gives `64a49312d01f` with evict-first off AND on, so the move is the drafter (a different acceptance pattern composes the mixed rounds differently), not evict-first. Reference updated in the harness.
+- Evict-first, the one text fork of last night (`pilot10` turn 14, ud, DFlash2, pinned depth 7): the texts part in the reasoning at "...prevents short tasks from" (' occupying' / ' grabbing'). Teacher-forced on a no-speculation server: ' grabbing' -1.031, ' occupying' -1.119, **0.09 apart**; and the evict-OFF configuration started cold on that turn takes ' grabbing' as well. A tie on the drafter's state, not evict-first.
+
+**Multi-slot speed with the new drafter** (the long arm's t/s, pinned depth 1, 32K coordinator + 3 executors, one run per cell except the q4 DSpine column = three):
+
+| phase | ud DFlash2 | ud DSpine | q4 DFlash2 | q4 DFlash2 + evict-first | q4 DSpine |
+|---|--:|--:|--:|--:|--:|
+| coordinator alone | 24.98 | 29.16 | 23.69 | 24.88 | 27.0-27.1 |
+| executors alone (1 / 2 / 3) | 15.0 / 13.8 / 11.6 | 15.3 / 13.0 / 11.5 | 16.5 / 16.1 / 13.9 | 16.5 / 16.1 / 13.9 | 16.9-17.0 / 14.6 / 14.5-14.6 |
+| mixed: coordinator | 13.37 | 13.63 | 17.29 | 17.38 | 15.6 (another text) |
+| mixed: executors | 11.3 / 10.5 / 10.7 | 11.1 / 10.4 / 10.5 | 12.6 / 12.9 / 12.7 | 12.6 / 12.9 / 12.6 | 13.0 / 11.3 / 13.0 |
+
+One stream gains 14-17%, evict-first alone 5% (the 32K coordinator no longer rebuilds). Several streams at depth 1 are flat on ud and mixed on q4 (executor 2 is 9-12% slower on the same text, executor 3 5% faster): 16-token streams, small samples, not a verdict - but nothing here says DSpine helps a multi-stream mix.
+
+**Not done.** The mint (held). The session replay of this exact manifest on q4 (evict-first was measured on ud only: +2.8%). A re-fit of the controller's tables on DSpine's confidences or on thinking-on text. The agents' prefix saves (they re-make themselves on first use; the old files stay on disk until overwritten).

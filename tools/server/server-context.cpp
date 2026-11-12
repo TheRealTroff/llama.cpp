@@ -2029,7 +2029,7 @@ private:
                     }
                 }
                 SLT_INF(slot, "slot restored: %zu tokens, %u checkpoints (%.1f MiB), drafter %s\n",
-                        slot.prompt.tokens.size(), count, n_bytes / (1024.0 * 1024.0), !ctx_dft ? "none" : dft_restored ? "restored" : "no file, KV cleared");
+                        slot.prompt.tokens.size(), count, n_bytes / (1024.0 * 1024.0), !ctx_dft ? "none" : dft_restored ? "restored" : "not restored, KV cleared");
             }
         }
         return nread;
@@ -2059,9 +2059,16 @@ private:
         std::error_code ec;
         const auto sz = std::filesystem::file_size(params_base.model.path, ec);
         const char * hm = getenv("LLAMA_KV_HEAD_MAJOR");
-        return "model=" + std::filesystem::path(params_base.model.path).filename().string() + " size=" + std::to_string(ec ? 0 : (uint64_t) sz) +
+        std::string res = "model=" + std::filesystem::path(params_base.model.path).filename().string() + " size=" + std::to_string(ec ? 0 : (uint64_t) sz) +
                " ctk=" + ggml_type_name(params_base.cache_type_k) + " ctv=" + ggml_type_name(params_base.cache_type_v) +
                " kv_head_major=" + (hm ? hm : "default");
+        // the sidecars are the drafter's: a save made with another drafter would restore with a cold one
+        const std::string & dft = params_base.speculative.draft.mparams.path;
+        if (!dft.empty()) {
+            const auto dsz = std::filesystem::file_size(dft, ec);
+            res += " drafter=" + std::filesystem::path(dft).filename().string() + " dsize=" + std::to_string(ec ? 0 : (uint64_t) dsz);
+        }
+        return res;
     }
 
     // tokens a prompt can resume when only its first lcp tokens are wanted: all of them when the prefix reaches the end,
@@ -2109,7 +2116,7 @@ private:
                 std::getline(f, meta2);
             }
             if (meta != identity) {
-                SRV_WRN("prefix save %s skipped: made for another model or KV configuration (%s)\n", name.c_str(), meta.c_str());
+                SRV_WRN("prefix save %s skipped: made for another model, drafter or KV configuration (%s)\n", name.c_str(), meta.c_str());
                 continue;
             }
             server_prefix_save cur;
