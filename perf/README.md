@@ -71,6 +71,15 @@ PASS on both lines. Both against the references re-recorded this evening (below)
   With the split off the DSpine manifest alone moves q4 mixed/txt-prose and three ud one-slot vision rows (one run).
 - `run-vision-multislot.sh` now arms the sync guard and fails on a missing row (it printed PASS over a hung server).
 
+**2026-11-12 night (owner: "I believe we have some work to do at width 9-16 on the UD line"): the ud 16-column matmul tile - BUILT, NOT
+PICKED (`perf/ud-skinny-n16.md`, branch `exp/ud-skinny-n16`).** At 9..16 columns every stored ud format ran the 64x32 prefill tile (MMA
+work for 32 columns, behind a cast and a concurrency reset per op). `GGML_MM_SKINNY_GEN_N16=1` routes them to a 16-column form of the
+generic skinny tile: bitwise identical to that route (1852/1852 seeded dumps; flag off = prod, 1676/1676), per call 0.62-0.70, the
+pinned width-16 round at 8K **348.6 -> 216 ms (-38%)**, width 12 344 -> 205, width 9 340 -> 200, the record text `ce826d8a3cbd` on
+every arm; three slots at 12 and 15 verify columns give the same text per slot. Two `proposed` ud manifest entries (that flag and
+`GGML_MM_SKINNY_N16=1` for the drafter's rows, also bitwise identical under the ud env). With today's pick only prefill tails of 9..16
+tokens reach it; what it opens (the slot budget of 8, a deep controller tier on ud) is listed in the note, not built.
+
 **2026-11-12 (owner: "1-3 but hold the mints for now. I want you to have a look at the wide attention first"): THE PICK'S DRAFTER
 IS DSpine - ~~NOT MINTED~~ MINTED the same evening (entry above).** ~~Every t/s record and every controller-arm reference below this entry is DFlash2's until a mint runs.~~
 (1) **Manifest (`perf/pick.sh`, prod `09b94f141`)**: `PICK_DRAFTER` = `Qwen3.8-27B-DSpine-b16-pureQ4_0-SOA-V1-FOLD-UD.gguf` on both
