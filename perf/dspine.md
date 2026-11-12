@@ -218,13 +218,13 @@ Serialized GPU ms per verify round by bucket (m1 = target, m2 = drafter):
 
 | bucket | q4 w8 | q4 w16 (tile) | ratio | ud w8 | ud w16 (generic) | ratio |
 |---|--:|--:|--:|--:|--:|--:|
-| target large matmuls | 92.1 | 144.7 | 1.57 | 118.0 | 285.0 | 2.4 |
+| target large matmuls | 92.1 | 144.7 | 1.57 | 119.0 | 285.0 | 2.39 |
 | target attention | 6.0 | 12.6 | 2.12 | 5.9 | 13.4 | 2.28 |
 | target vocab head | 4.0 | 6.6 | 1.68 | 5.9 | 13.0 | 2.19 |
 | target recurrent (GDN) | 5.6 | 9.4 | 1.67 | 5.7 | 9.9 | 1.75 |
-| target small matmuls (plain q4_0 / q8_0) | 9.6 | 9.6 | 0.99 | 8.6 | 16.4 | 1.91 |
+| target small matmuls (plain formats) | 9.6 | 9.6 | 0.99 | 11.2 | 20.8 | 1.86 |
 | target elementwise + state copies | 6.0 | 10.6 | 1.77 | 6.2 | 11.6 | 1.89 |
-| drafter (matmuls + head + attention) | 14.6 | 23.3 | 1.6 | 16.0 | 28.8 | 1.8 |
+| drafter (matmuls + head + attention) | 14.6 | 23.3 | 1.60 | 16.6 | 29.9 | 1.80 |
 | TOTAL | 137.8 | 216.9 | 1.57 | 170.4 | 383.7 | 2.25 |
 
 Against the memory rate (`census-groups.py`, group walls from `GGML_METAL_PROFILE=2`, floor = the round's bytes at 252 GB/s):
