@@ -324,4 +324,18 @@ Turn 2 (context 1580 > sink 64 + window 1024): `init: sequence 0 positions are n
 
 One stream gains 14-17%, evict-first alone 5% (the 32K coordinator no longer rebuilds). Several streams at depth 1 are flat on ud and mixed on q4 (executor 2 is 9-12% slower on the same text, executor 3 5% faster): 16-token streams, small samples, not a verdict - but nothing here says DSpine helps a multi-stream mix.
 
+**The mint's benchprompt arms under this manifest, a sha probe, not a mint** (`ctrlsha-nov12-{ud,q4}`, prod `65627769c` = this manifest + the FA cap at 16, `run-prod-pick.sh` with `ARMS=` the f16 and Turbo4 300/600 arms and the two no-speculation arms, `MULTISLOT=0 VISION=0`, one run per arm; the owner asked "All fixed width shas we've seen are unchanged?" while deciding on the split-K branch):
+
+| arm | ud sha | ud t/s (Nov 10 mint) | q4 sha | q4 t/s (Nov 10 mint) |
+|---|---|--:|---|--:|
+| f16 300 (controller) | `9c53aaade052` = record | 30.25, first arm (32.3-32.4) | `d2953fccfb41` = record | 33.16 (32.7-33.2) |
+| f16 600 (controller) | `86b6e9b02cf0` = record | 32.21 (32.2-32.3) | `441120c66064` = record | 35.34 (34.4-34.5) |
+| f16 no speculation | `9c53aaade052` = record | 12.99 (13.20) | `d2953fccfb41` = record | 14.19 (14.60) |
+| Turbo4 300 (controller) | `d180ae89f168` = record | 34.02 (32.56) | **`86213d038a29`** (record `f07b0f8c58e6`) | 33.56 (34.64) |
+| Turbo4 600 (controller) x2 | **`b455b01ab841`** / `abc0c5af7300` = record | 32.76 / 32.56 (30.40 / 30.43) | **`61c00439a03a` x2** (record `801cb0758d4e`) | 32.16 / 32.07 (34.36 / 34.36) |
+| Turbo4 no speculation | `d180ae89f168` = record | 12.80 (13.07) | `7c5254d01b12` = record | 14.10 (14.47) |
+
+- **No pinned or no-speculation text moved; the f16 controller arms hold on both lines.** The Turbo4 controller arms moved on q4 to texts already on record (`86213d038a29` = the pinned-depth text and the Sep 19 mint's 300 text; `61c00439a03a` = the 600 arm's fork partner of 2026-09-23), and fork between runs on ud at 600 (`b455b01ab841` is new). Controller arms are statistical (README, `mint-controller-arm-is-statistical`); the next mint re-records them on both lines whatever else rides with it.
+- **q4 Turbo4 at 600 reads 6.5% under the DFlash2 record, ud 7.4% over.** The no-speculation arms read 2-3% under Nov 10 on both lines the same hour (machine state), so about -4% and +10% net. q4: acceptance 59.6% (64.1% under DFlash2, on another text), `k hist [3:95 7:94]` against `[3:93 7:87]`; ud: 71.8 / 70.4% (65.9%), `[3:58 7:98]` against `[3:92 7:86]`. One run per arm on a thinking-off prompt: consistent with the equal-depth table at the top (DSpine under DFlash2 on cold thinking-off text, level on the agent session), not a verdict on q4 - the q4 session replay under this manifest is still not run.
+
 **Not done.** The mint (held). The session replay of this exact manifest on q4 (evict-first was measured on ud only: +2.8%). A re-fit of the controller's tables on DSpine's confidences or on thinking-on text. The agents' prefix saves (they re-make themselves on first use; the old files stay on disk until overwritten).
