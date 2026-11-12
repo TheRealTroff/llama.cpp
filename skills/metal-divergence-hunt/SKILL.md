@@ -201,3 +201,20 @@ copies, so the ninth slot was never written (fix `d9006a401` on `exp/dspine`, on
 - A single-request harness for this kind of ladder (one server, one prompt, f16 KV, `UNSET_ENV` / `NOENV`, depth 0 =
   no speculation) is ~40 lines over `pick.sh`; `run-prod-pick.sh` prefills the 8K benchprompt per arm, which is a
   minute per trial where 15 seconds do.
+
+## A diagnostic mode can drop work itself: the per-op profiler past 2048 ops (2026-11-12)
+
+The width-16 census's `GGML_METAL_PROFILE=1` arm generated garbage ("does not match the expected Content-only format",
+0.3% acceptance on ud) while the unprofiled run and `GGML_METAL_PROFILE=2` gave the recorded text. The profiler's loop
+ended the ENCODING of a command buffer when its 4096-sample buffer was full (2048 ops): the rest of the range never
+ran. Width 16 passes that (one conv-carry copy per row and conv); no pick width does. Fixed on `exp/dspine`
+(`7f68bd448`, chained sample buffers), NOT on prod as of this entry.
+
+- **Before trusting a profile, check the profiled run's sha and acceptance against the unprofiled anchor** - the
+  harness prints both on adjacent lines (`run-w8-decomp.sh`); a profile of a run that computed something else is not
+  a profile of the round.
+- The isolation that named it: bare env + the profiler = garbage, bare env alone = the reference, pick env + the
+  profiler on a short prompt = the reference (fewer nodes: the fusion absorbs the copies). A fault that tracks the
+  NODE COUNT of a command buffer, not a flag, points at a fixed-size table in the instrument.
+- The census tools split decode from prefill at 8 columns: `CENSUS_DECODE_WMAX=16` for a depth-15 drafter (on
+  `exp/dspine`), or the width-16 rows are filed under prefill and "rounds" reads 3.
