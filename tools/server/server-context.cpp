@@ -1991,7 +1991,11 @@ private:
                 if (!sd.empty() && fread(sd.data(), 1, sd.size(), f.get()) != sd.size()) {
                     throw std::runtime_error("truncated drafter state file");
                 }
-                common_speculative_set_state_full(spec.get(), slot.id, sd);
+                if (!common_speculative_set_state_full(spec.get(), slot.id, sd) && ctx_dft) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                    dft_restored = false;
+                    SLT_WRN(slot, "%s: the drafter sidecars belong to another drafter - ignored, drafter KV cleared\n", filepath.c_str());
+                }
             }
         }
         {
