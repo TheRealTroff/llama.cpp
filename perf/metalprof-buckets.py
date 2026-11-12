@@ -13,6 +13,7 @@ Usage: metalprof-buckets.py <server.log> [--rounds N] [--top N]
 """
 
 import argparse
+import os
 import re
 import sys
 
@@ -44,21 +45,25 @@ def parse(path):
     return rows
 
 
+# the widest batch that counts as a decode round: 8 for every pick; CENSUS_DECODE_WMAX=16 for a depth-15 drafter (DSpine)
+DECODE_WMAX = int(os.environ.get('CENSUS_DECODE_WMAX', '8'))
+
+
 def is_decode(r):
     if r['op'] == 'FLASH_ATTN_EXT':
-        return r['s0'][1] <= 8            # query count
+        return r['s0'][1] <= DECODE_WMAX            # query count
     if r['op'] == 'GATED_DELTA_NET':
-        return r['s0'][2] <= 8
+        return r['s0'][2] <= DECODE_WMAX
     if r['op'] == 'SSM_CONV':
-        return r['dst'][-1] <= 8          # s1 is the always-wide state/history
+        return r['dst'][-1] <= DECODE_WMAX          # s1 is the always-wide state/history
     if r['op'] == 'CONCAT':
-        return r['s1'][0] <= 8            # the conv window: [n_state, C] ++ [tokens, C]
+        return r['s1'][0] <= DECODE_WMAX            # the conv window: [n_state, C] ++ [tokens, C]
     # the dump prints two dst dims: a 3D activation ([128, 48, T], [128, 16, T]) carries its token
     # count in s0[2] (found 2026-09-10: the post-GDN norm, the L2 norms and the gate ops were filed
     # under prefill by the dst rule)
     if len(r['s0']) >= 3 and r['s0'][2] > 1 and r['op'] != 'MUL_MAT':
-        return r['s0'][2] <= 8
-    return r['dst'][-1] <= 8 and r['s1'][-1] <= 8
+        return r['s0'][2] <= DECODE_WMAX
+    return r['dst'][-1] <= DECODE_WMAX and r['s1'][-1] <= DECODE_WMAX
 
 
 def bucket(r):
