@@ -3716,7 +3716,8 @@ size_t ggml_metal_op_mul_mat_extra_src1f16(const ggml_tensor * op) {
 // Qwen3.8 graphs that is ffn_down and the attention / GDN out projections, which run alone. The gate is by shape because
 // mode 2's barrier ends the concurrency group: on a row that shares its group (the drafter's 5120x4096 attn_q with k and v)
 // it cost +35 us per group (2026-11-10). Changes the K summation order: not byte-identical.
-// Decided from the op alone: the allocation (mode 2's partials live after dst) and the encode must agree.
+// Decided from the op alone: the allocation (mode 2's partials live after dst) and the encode must agree, so both pass the
+// op the encoder routes - the 2D fold of a [K, T, S] activation (ggml_metal_op_mul_mat_extra_splitk).
 static int ggml_metal_mul_mat_skinny_ks_mode(void) {
     static const int env_mode = getenv("GGML_MM_SKINNY_KS_MODE") ? atoi(getenv("GGML_MM_SKINNY_KS_MODE")) : 2;
     return env_mode == 1 ? 1 : 2;
@@ -3765,7 +3766,17 @@ static int ggml_metal_mul_mat_skinny_ks(const ggml_tensor * op) {
 }
 
 size_t ggml_metal_op_mul_mat_extra_splitk(const ggml_tensor * op) {
-    const int ks = ggml_metal_mul_mat_skinny_ks(op);
+    // the encoder routes a folded per-sequence projection as its 2D fold (ggml_metal_mul_mat_fold): ask about THAT shape.
+    // Asking about the 3D op reserved nothing while the encoder split the fold and wrote ks partials behind dst - garbage
+    // logits on ud, a GPU hang on q4 in every multi-sequence graph of 6..8 columns (2026-11-12, the 2026-09-23 defect again)
+    int ks;
+    if (ggml_metal_mul_mat_soa_folds(op)) {
+        ggml_tensor src1f, dstf;
+        ggml_metal_mul_mat_fold(op, dstf, src1f);
+        ks = ggml_metal_mul_mat_skinny_ks(&dstf);
+    } else {
+        ks = ggml_metal_mul_mat_skinny_ks(op);
+    }
     if (ks == 0 || ggml_metal_mul_mat_skinny_ks_mode() != 2) {
         return 0;
     }

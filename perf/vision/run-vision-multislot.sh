@@ -14,7 +14,8 @@ source "$B/perf/pick.sh"; pick_check "$LINE" || exit 1
 pick_env "$LINE" turbo4; pick_args "$LINE" turbo4
 D=$OUT/$TAG-$LINE; mkdir -p "$D"; SLOG=$D/server.log
 if lsof -ti :$PORT >/dev/null 2>&1; then echo "ABORT: port $PORT busy"; exit 1; fi
-env "${PICK_ENV[@]}" ${EXTRA:-} "$BIN/llama-server" -m "$PICK_MODEL" "${PICK_ARGS[@]}" "${PICK_SPEC[@]}" --mmproj "$MMPROJ" \
+# the sync guard: without it a hung command buffer held each concurrent phase for the driver's 1800 s (2026-11-12)
+env "${PICK_ENV[@]}" GGML_METAL_SYNC_TIMEOUT=${SYNC_TIMEOUT:-120} ${EXTRA:-} "$BIN/llama-server" -m "$PICK_MODEL" "${PICK_ARGS[@]}" "${PICK_SPEC[@]}" --mmproj "$MMPROJ" \
   --jinja --chat-template-file "$HERE/chat-template-nothink.jinja" -np 4 -lv 3 --port $PORT > "$SLOG" 2>&1 &
 PID=$!
 for i in $(seq 1 240); do curl -sf -o /dev/null "http://127.0.0.1:$PORT/health" && break; sleep 2; kill -0 $PID 2>/dev/null || { echo "server died"; tail -5 "$SLOG"; exit 1; }; done
@@ -70,6 +71,11 @@ for phase, res in (('mixed', mixed), ('quad', quad)):
     for k, r in res.items():
         key = f"{phase}/{k}"; rec.append(f"{key}:{r['sha']}")
         if key in ref and ref[key] != r['sha']: moved.append(key)
+# a request that died (server killed, timeout) leaves no row: that is a failure, not a pass (2026-11-12: a hung q4 server
+# returned nothing in both concurrent phases and the gate printed PASS)
+want = {'mixed': ['img-menu','txt-code','txt-prose','txt-chat'], 'quad': ['img-menu','img-steak','img-bar','img-rome']}
+for phase, res in (('mixed', mixed), ('quad', quad)):
+    moved += [f"{phase}/{k} (no result)" for k in want[phase] if k not in res]
 if ref: print('RESULT:', 'PASS - every concurrent sha equals its recorded reference' if not moved else 'FAIL - SHA MOVED on ' + ', '.join(moved))
 else: print('RESULT: no multi-slot reference given - record: MS-REF ' + ' '.join(rec))
 sys.exit(1 if moved else 0)
