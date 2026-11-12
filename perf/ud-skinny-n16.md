@@ -88,12 +88,54 @@ A census tool defect found on the way: `agx-cost-dataset.py` did not default the
 
 With today's pick the flag is reached only by a prefill tail of 9..16 tokens: the controller's widths are {3,7} and `LLAMA_SPEC_SLOT_BUDGET` holds a multi-slot verify at 8 columns. On those tails it is bitwise identical. What the cheaper wide round opens, none of it built or measured here:
 
-1. **The slot budget** (`server-context.cpp`: "9+ the generic 32-column tile at ~2.4x the cost" is the reason it is 8). On ud that cost is now 1.4-1.5x. Two slots at depth 7 or three to four at depth 3 against today's depth 3 / 1 is a SPEC-class re-pricing (`parallel-streams.md` has the q4 one from September: 16 paid at 4+ slots, lost at 2-3).
+1. ~~**The slot budget**~~ DONE 2026-11-13, section "The slot budget, re-priced" below. As it stood: (`server-context.cpp`: "9+ the generic 32-column tile at ~2.4x the cost" is the reason it is 8). On ud that cost is now 1.4-1.5x. Two slots at depth 7 or three to four at depth 3 against today's depth 3 / 1 is a SPEC-class re-pricing (`parallel-streams.md` has the q4 one from September: 16 paid at 4+ slots, lost at 2-3).
 2. **A deep tier in the controller on ud** (`exp/dspine-ev15`, parked on q4 at a 247 ms wide round: -3.8% on a read-and-explain session, +1.8% on an editing one). ud was never priced because its wide round was 363 ms. At 216 ms against 145 the ratio is q4's.
 3. **Split-K at 9..16 columns** for the rows that run alone (`GGML_MM_SKINNY_KS`): a summation-order change, and unlike the tile it would move prefill tails. Not priced; the fixed part it removes is a smaller share of a 16-column call than of an 8-column one.
 4. **Long context:** at 200K the width-16 round was 584 ms with attention at 39% (`fa-w16-gqa.md`). The matmul saving is the same ~130 ms there. Not run.
 5. The q4 line's `GGML_MM_SKINNY_N16=1` is still not in its manifest: there it moves the target's 9..16-column numerics off the half-accumulate mul_mm tile (`dspine.md`: the text returned to the reference with it).
 
+## The slot budget, re-priced (2026-11-13 small hours, owner: "let's do 2")
+
+Status: **MEASURED; two server knobs built on this branch, default behaviour unchanged; two more `proposed` ud manifest entries.** With the tile, a wider verify pays from three generating slots on and loses at two. In aggregate t/s it is +12..+16% at 3-5 slots and +5..+13% at 6-8; the cost is that the stream the drafter predicts worst runs about 10% slower.
+
+**Setup** (`perf/udn16-harness/slotbudget.sh` over `run-slot-mix.sh`): N executors on N slots (one more slot idle), ud pick, Turbo4, 8192 per slot, the cold prompts chat-templated (01 code, 02 prose, 04 math, 05 json, 06 algorithms, 07 shell, 08 story; 03 stops at 43 tokens and runs only in the 8-slot arm), 300 tokens each, one request per stream. Arms repeat exactly (same accepted counts, same texts, t/s within 0.2% over two reps), so one run per arm is quoted.
+
+**The metric.** The phase wall is set by the slowest stream and the per-stream rates include the tail in which fewer slots generate; the first table I read (sum of per-stream t/s against tokens over the wall) disagreed with itself by 19 points at four slots. `slot-mix-driver.py` now reports the window in which every executor is generating (`steady` in the JSON: first token of the last stream to start .. last token of the first to finish) and the tokens all streams emit inside it. Every number below is that.
+
+| slots | the pick (budget 8) | columns | wide budget 16 from 3 slots + the tile | columns | |
+|--:|--:|--:|--:|--:|--:|
+| 2 | 35.5 t/s (cap 3) | 8 | 35.5 (unchanged) | 8 | 0 |
+| 3 | 38.3 (cap 1) | 6 | **43.0** (cap 3) | 12 | **+12%** |
+| 4 | 50.0 (cap 1) | 8 | **57.9** (cap 3) | 16 | **+16%** |
+| 5 | 50.7 (off) | 5 | **59.1** (cap 2) | 15 | **+16.5%** |
+| 6 | 46.9 (off) | 6 | 52.9 (cap 1) | 12 | +13% |
+| 7 | 53.7 (off) | 7 | 58.2 (cap 1) | 14 | +8% |
+| 8 | 60.5 (off) | 8 | 63.8 (cap 1) | 16 | +5.5% (a 5 s window: the 43-token stream ends it) |
+
+Two slots at budget 16 (cap 7, 16 columns): 30.8 against 35.5 (-13%); pinned depth 7 against pinned depth 3: 28.3 against 35.8 (-21%). The 16-column round costs 1.38x the 8-column one there and two slots at depth 7 commit 4.9 tokens a round against 4.6 at depth 3. Pinned depths at three slots: depth 1 38.6, depth 3 43.1, depth 4 44.8; at four: depth 1 50.5, depth 3 58.2 - the controller arms above sit on the pinned ones.
+
+**Who pays.** Per stream inside the window, budget 8 -> wide:
+
+| slots | code | prose | math | json | algorithms | shell | story |
+|--:|--:|--:|--:|--:|--:|--:|--:|
+| 3 | +16% | **-9%** | +28% | | | | |
+| 4 | +13% | **-12%** | +24% | +35% | | | |
+| 5 | +13% | **-10%** | +28% | +33% | +19% | | |
+| 6 | +10% | +3% | +16% | +20% | +12% | +15% | |
+| 7 | +9% | +2% | +15% | +18% | +11% | +13% | **-8%** |
+
+Every slot pays the wider round and a stream that accepts little gets nothing back. The time to finish an equal-length batch (set by that stream) does not improve: 27.3 -> 28.2 s at three slots, 29.4 -> 30.0 at four, 34.4 -> 33.0 at five; the mean completion time does (26.4 -> 24.0, 28.2 -> 24.7, 34.4 -> 29.6 s). Narrowing the slow stream's verify would not help it: past 8 columns the round is flat in the column count.
+
+**Two server changes (this branch, `tools/server/server-context.cpp`):**
+- `LLAMA_SPEC_SLOT_BUDGET_WIDE_FROM` (default 4, today's hard-coded value): the generating-slot count from which `LLAMA_SPEC_SLOT_BUDGET_WIDE` applies.
+- **The controller snaps a budget cap down to a depth it can verify** (`spec_ev_t::snap`, `LLAMA_SPEC_EV_SNAP=0` turns it off). Found by the first run: budget 16 at three slots caps the block at 4, the controller's widths are {3,7}, so every round drafted 4 and verified 3 - and read **33.1 t/s, -14% against the pick**, where a cap of 3 reads 43.0. The wasted draft token is 6.5 ms of a 200 ms round; the rest of the loss is fewer tokens committed per round (math 2.2 a round against 3.4 at the same verify depth, same text) and is NOT explained. With the snap the same budget reads 43.0. Under the pick's budget 8 no cap falls between two widths, so the snap changes nothing there: two slots reproduce to the token (35.50 t/s, 356 of 870 accepted, both texts) and the multi-slot gate passes on the rebuilt server (`udn16-nov13-msgate`).
+
+**Proposed, not picked** (ud manifest, class SPEC, they need the two tile entries): `LLAMA_SPEC_SLOT_BUDGET_WIDE=16`, `LLAMA_SPEC_SLOT_BUDGET_WIDE_FROM=3`. One slot is untouched by construction and two slots keep budget 8.
+
+**The forecast, scored** (`forecast-slotbudget.txt`, frozen before the first run): two slots "a wash, -5..+3%" - **missed**, -13% (the guessed 4.7 committed per round at depth 7 was far too high on cold prompts). Three slots: reading (a) +5..+10%, reading (b) a loss - **+12% with a verifiable cap, -14% with the cap budget 16 gave**: (a)'s direction, for a reason neither reading named. Four slots: (a) +10..+18% - **+16%, held**; (b) said +3%. Eight: +8..+15% - +5.5% on a short window, +8% at seven: the low edge.
+
+**Not measured:** q4 (its tile and `LLAMA_SPEC_SLOT_BUDGET_WIDE=16` exist since September; whether three slots pay there is open), long contexts (the wide round's attention grows with the context, the 8-column one's too), thinking-on streams, a coordinator beside the executors, f16 KV, and spec-off at 6-7 slots against 5 (five slots with speculation off, 50.7, beat six, 46.9: widths 6-7 pay the 8-column tile).
+
 ## Harness (`perf/udn16-harness/`, all take `B=<tree>`; results `kvquant-experiments/results/udn16-nov13/` and `results/udn16-nov13-*`)
 
-`ident.sh` (seeded dumps, flag off vs on; 13 min per arm - run it detached), `percall.sh`, `ingraph.sh`, `multislot.sh`, `census.sh`, `batch2.sh` (widths 9 and 12 + the prod multiset compare).
+`ident.sh` (seeded dumps, flag off vs on; 13 min per arm - run it detached), `percall.sh`, `ingraph.sh`, `multislot.sh`, `census.sh`, `batch2.sh` (widths 9 and 12 + the prod multiset compare). `slotbudget.sh` (arms `N:b8`, `N:b16`, `N:b12`, `N:b8w16`, `N:b8w16f3`, with `:dD` for a pinned depth; logs `udn16-nov13/slotbudget-*.log`, tags `udn16-sb*`).

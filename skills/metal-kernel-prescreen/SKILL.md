@@ -834,3 +834,19 @@ from 348.6 to 216 ms, bitwise identical. What carried over as method:
    every always-set function constant defaulted in `agx-cost-dataset.py` (`'hb': 0` was missing: the 8-column tile still
    matched, the 16-column one read "profile does not match this binary" on all ten rows).
 
+## Pricing a multi-stream policy: measure the window in which every stream generates (2026-11-13, `perf/ud-skinny-n16.md`)
+
+A kernel that makes a wider verify cheap is worth what the scheduler does with it, and the two obvious multi-stream numbers both
+mislead. Tokens over the phase wall is set by the slowest stream; the sum of per-stream t/s includes each stream's tail with fewer
+slots generating. On the first slot-budget table they disagreed by 19 points at four slots.
+
+- Use the window from the first token of the last stream to start to the last token of the first to finish, and count every
+  stream's tokens inside it (`slot-mix-driver.py` writes it as `steady`). Report the per-stream rates inside the same window:
+  a deeper shared verify moves time from the streams that accept little to the ones that accept a lot (+13..+35% against -10%).
+- Keep the streams the same length (a prompt that stops early ends the window; put it last so only the widest arm runs it).
+- Run the pinned-depth ladder beside the controller arms. When the controller reads far below the pinned arm of the same verify
+  depth, the policy and the controller disagree somewhere: here a budget cap of 4 against verify widths {3,7} drafted tokens that
+  were never verified and read -14% where the pinned depth read +12%.
+- These arms repeat to the token here (same accepted counts and texts across reps), so a second rep buys nothing; spend the
+  time on another slot count.
+

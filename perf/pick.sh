@@ -128,6 +128,9 @@ PICK_MANIFEST=(
   # a prefill tail of 9..16 tokens). PICK_PROPOSED=1 enables BOTH lines below (and every other proposed flag).
   "GGML_MM_SKINNY_GEN_N16=1|BI|ud|proposed|ud-skinny-n16.md (the 16-column generic skinny tile for the stored ud formats and the block formats the ud file keeps: bitwise identical to the 64x32 mul_mm tile it replaces on 1852/1852 seeded MUL_MAT dumps, flag off = prod on 1676/1676; per call 0.62-0.70; pinned width 16 at 8K 348.6 -> 216 ms per round (-38%), width 12 344 -> 205, width 9 340 -> 200, text ce826d8a3cbd on every arm; three slots at 12 and 15 columns the same text per slot)"
   "GGML_MM_SKINNY_N16=1|BI|ud|proposed|ud-skinny-n16.md (the q4_0 SoA 16-column tile; on the ud line it serves only the drafter's rows - no Q4_0_SOA row in the ud target's profile - and is bitwise identical under the ud env, 28/28 seeded dumps at 9..16 columns; it was on in BOTH arms of every measurement of the entry above; parallel-streams.md 2026-09-04, dspine.md. On the q4 line it moves the TARGET's 9..16-column numerics off the acch mul_mm tile: not proposed there)"
+  # PROPOSED 2026-11-13, NOT picked: the wide slot budget from three generating slots on (needs the two tile entries above)
+  "LLAMA_SPEC_SLOT_BUDGET_WIDE=16|SPEC|ud|proposed|ud-skinny-n16.md 'The slot budget, re-priced' (aggregate t/s while every stream generates, ud Turbo4 cold prompts: 3 slots 38.3 -> 43.0, 4 slots 50.0 -> 57.9, 5 slots 50.7 -> 59.1, 6-8 slots +5..+13%; the worst-predicted stream runs ~10% slower; two slots and one slot unchanged)"
+  "LLAMA_SPEC_SLOT_BUDGET_WIDE_FROM=3|SPEC|ud|proposed|ud-skinny-n16.md (the slot count from which the wide budget applies; server default 4)"
   "GGML_FA_TR=6|NUM-TG|none|refused|ud-model.md step 16 C (folded norm, KLD a wash; owner took =9)"
   "GGML_KQ_SOA_EXACT=0|NUM-PP|none|refused|ud-model.md step 15 (=0 is the upstream half-division tile; the exact tile is the default, owner)"
 )

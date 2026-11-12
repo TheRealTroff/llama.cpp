@@ -79,6 +79,12 @@ pinned width-16 round at 8K **348.6 -> 216 ms (-38%)**, width 12 344 -> 205, wid
 every arm; three slots at 12 and 15 verify columns give the same text per slot. Two `proposed` ud manifest entries (that flag and
 `GGML_MM_SKINNY_N16=1` for the drafter's rows, also bitwise identical under the ud env). With today's pick only prefill tails of 9..16
 tokens reach it; what it opens (the slot budget of 8, a deep controller tier on ud) is listed in the note, not built.
+**2026-11-13 (owner: "let's do 2"): the slot budget re-priced on ud with that tile - MEASURED, NOT PICKED (same note, same branch).** A
+wider multi-slot verify pays from three generating slots on and loses at two. Aggregate t/s while every stream generates: 3 slots
+38.3 -> 43.0, 4 slots 50.0 -> 57.9, 5 slots 50.7 -> 59.1, 6-8 slots +5..+13%; two slots at budget 16 lose 13%. The stream the drafter
+predicts worst runs ~10% slower, and an equal-length batch finishes no sooner. Built: `LLAMA_SPEC_SLOT_BUDGET_WIDE_FROM` (default 4)
+and a controller snap of the budget's cap to a depth it can verify (a cap of 4 against widths {3,7} read -14%); defaults unchanged,
+two slots reproduce to the token, multi-slot gate PASS. `slot-mix-driver.py` reports the all-streams-generating window (`steady`).
 
 **2026-11-12 (owner: "1-3 but hold the mints for now. I want you to have a look at the wide attention first"): THE PICK'S DRAFTER
 IS DSpine - ~~NOT MINTED~~ MINTED the same evening (entry above).** ~~Every t/s record and every controller-arm reference below this entry is DFlash2's until a mint runs.~~

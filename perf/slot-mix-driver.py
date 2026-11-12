@@ -131,9 +131,23 @@ def main():
         results.append(res)
         phase_wall["mix"] = time.time() - t0
 
+    # the window in which EVERY executor of a phase is generating (first token of the last to start .. last token of the
+    # first to finish): the aggregate rate at that slot count. A phase's wall is set by its slowest stream and the
+    # per-stream rates include the tail with fewer slots generating (2026-11-13, perf/ud-skinny-n16.md)
+    steady = {}
+    for ph in ("execs", "mix"):
+        ex = [r for r in results if r.get("phase") == ph and r.get("role") == "exec" and r.get("round") == 0 and r.get("stamps")]
+        if len(ex) < 2:
+            continue
+        w0 = max(r["stamps"][0] for r in ex); w1 = min(r["stamps"][-1] for r in ex)
+        if w1 <= w0:
+            continue
+        per = {r["id_slot"]: sum(1 for x in r["stamps"] if w0 < x <= w1) for r in ex}
+        steady[ph] = {"n_streams": len(ex), "window_s": w1 - w0, "tokens": sum(per.values()),
+                      "agg_tps": sum(per.values()) / (w1 - w0), "per_slot": per}
     for r in results:
         r.pop("stamps", None)
-    json.dump({"label": a.label, "phase_wall": phase_wall, "results": results}, open(a.out, "w"), indent=1)
+    json.dump({"label": a.label, "phase_wall": phase_wall, "steady": steady, "results": results}, open(a.out, "w"), indent=1)
 
     # ---- table ----
     print(f"--- {a.label} ---")
