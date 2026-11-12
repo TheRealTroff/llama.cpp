@@ -1367,11 +1367,25 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             id<MTLCounterSampleBuffer> sb = ggml_metal_prof_new_smpbuf(device);
             GGML_ASSERT(sb != nil);
 
+            // a command buffer can hold more ops than one sample buffer has slots (verify width 9 and up: one
+            // conv-carry copy per row). The loop used to stop there and the rest of the range was never
+            // encoded - wrong output under the profiler. Chain sample buffers instead.
+            const int n_per_sb = GGML_METAL_PROF_MAX_SAMPLES/2;
+            NSMutableArray * sbs = [[NSMutableArray alloc] init];
+            [sbs addObject:sb];
+            [sb release];
+
             NSMutableArray * keys = [[NSMutableArray alloc] init];
 
             int raw = idx_start;
             int k   = 0;
-            while (raw < idx_end && 2*(k + 1) <= GGML_METAL_PROF_MAX_SAMPLES) {
+            while (raw < idx_end) {
+                if (k > 0 && k % n_per_sb == 0) {
+                    sb = ggml_metal_prof_new_smpbuf(device);
+                    GGML_ASSERT(sb != nil);
+                    [sbs addObject:sb];
+                    [sb release];
+                }
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(
                     ctx->dev,
                     cmd_buf,
@@ -1384,7 +1398,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
                     ctx->debug_graph,
                     ctx->debug_fusion,
                     (void *) sb,
-                    2*k);
+                    2*(k % n_per_sb));
 
                 if (ggml_metal_op_n_nodes(ctx_op) == 0) {
                     ggml_metal_op_free(ctx_op);
@@ -1414,18 +1428,22 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
 
             [cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
                 GGML_UNUSED(cb);
-                NSData * data = [sb resolveCounterRange:NSMakeRange(0, 2*n_ops)];
-                if (data && data.length >= 2*n_ops*sizeof(uint64_t)) {
-                    const uint64_t * ts = (const uint64_t *) data.bytes;
-                    for (int i = 0; i < n_ops; ++i) {
-                        if (ts[2*i] != 0 && ts[2*i + 1] != (uint64_t) -1 && ts[2*i + 1] > ts[2*i]) {
-                            ggml_metal_prof_add([keys[i] UTF8String], ts[2*i + 1] - ts[2*i]);
+                for (int b = 0; b*n_per_sb < n_ops; ++b) {
+                    const int n_b = MIN(n_per_sb, n_ops - b*n_per_sb);
+                    id<MTLCounterSampleBuffer> sb_b = (id<MTLCounterSampleBuffer>) sbs[b];
+                    NSData * data = [sb_b resolveCounterRange:NSMakeRange(0, 2*n_b)];
+                    if (data && data.length >= 2*n_b*sizeof(uint64_t)) {
+                        const uint64_t * ts = (const uint64_t *) data.bytes;
+                        for (int i = 0; i < n_b; ++i) {
+                            if (ts[2*i] != 0 && ts[2*i + 1] != (uint64_t) -1 && ts[2*i + 1] > ts[2*i]) {
+                                ggml_metal_prof_add([keys[b*n_per_sb + i] UTF8String], ts[2*i + 1] - ts[2*i]);
+                            }
                         }
                     }
                 }
             }];
 
-            [sb release];
+            [sbs release];
             [keys release];
         } else {
             ggml_metal_op_t ctx_op = ggml_metal_op_init(
