@@ -54,7 +54,7 @@ command buffer - wrong text at verify width 9 and up, and a profile of a differe
 (5) **The wide attention** (`perf/fa-w16-gqa.md`): at verify widths 9-16 the decode FA was on the plain 8-row route, 12 KV passes
 per KV head where the 24-row GQA tile needs 4. `GGML_FA_GQA_WMAX=16` (no kernel change, bitwise identical on 4915/4915 seeded
 dumps per line) takes 14% (q4) / 19.5% (ud) off the call at 200K; the ud 200K width-16 round goes 635 -> 584 ms, same text. At
-200K attention is 44% of that round (6% at 8K). **`proposed` in the manifest, not picked** - the pick has no width above 8 today.
+200K attention is 44% of that round (6% at 8K). ~~`proposed` in the manifest, not picked - the pick has no width above 8 today.~~ **PICKED the same day (owner: "Raise the cap btw, I don't see a downside to it"): the manifest's one `GGML_FA_GQA_WMAX` entry is 16 on both lines, NOT MINTED. Gate `cap16-nov12` + `msgate-nov12-cap16-{ud,q4}` (prod `d3d1e4c8e` + the manifest, binary 11-12 10:44): pinned depth 3 / 7 / 15 at 8K = `86213d038a29` (q4) / `ce826d8a3cbd` (ud) on all six arms, the depth-15 `fa-route:` lines are GQA tiles only, multi-slot short + long PASS on both lines.**
 A 32-row plan (3 passes) is built and refuted on `exp/fa-w16-gqa`.
 
 **2026-11-11 (owner: "The fix is a no-brainer"; "Yes" to a thinking-on arm; "I would *love* to have a number where the thinking
