@@ -10479,6 +10479,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 256, 4, 4096, {1, 1}, {2, 1}));
     }
 
+    // 9..16 columns: the 16-column generic skinny tile (GGML_MM_SKINNY_GEN_N16=1, perf/ud-skinny-n16.md) against the
+    // 64x32 mul_mm tile it replaces - stored ud formats and the block formats the ud file keeps, tail rows,
+    // every column count, and folded activation batches of 12 and 16 columns
+    for (ggml_type t : {GGML_TYPE_IQ4_XS_SOA, GGML_TYPE_Q4_K_SOA, GGML_TYPE_Q5_K_SOA, GGML_TYPE_IQ4_NL_SOA, GGML_TYPE_Q3_K_SOA,
+                        GGML_TYPE_Q6_K_SOA, GGML_TYPE_IQ3_S_SOA, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K}) {
+        for (int n : {9, 10, 11, 12, 13, 14, 15, 16}) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 256, n, 512, {1, 1}, {1, 1}));
+        }
+        for (int n : {9, 16}) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 37, n, 256, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 48, n, 5120, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 5120, 16, 6144, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 6144, 13, 5120, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 256, 4, 4096, {1, 1}, {3, 1}));
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 256, 8, 4096, {1, 1}, {2, 1}));
+    }
+
     // GGML_TEST_MM_EVAL_SHAPES="type_a:m:n:k;..." adds mul_mat EVAL cases at arbitrary shapes (perf/splitk-single-op.md,
     // 2026-11-10: a route gated on the real row count and K has no case in the fixed list). Same grammar as the perf hook.
     if (const char * shapes = getenv("GGML_TEST_MM_EVAL_SHAPES")) {
@@ -10756,7 +10774,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
 
     // the UD line's q6_K lm_head (perf/w8-decomp-sep18.md, the q6_K head item): native block q6_K as the file
     // stores it, and its stored SoA twin for the conversion question, at every decode/speculative width
-    for (int bs : {1, 2, 3, 4, 5, 6, 7, 8}) {
+    for (int bs : {1, 2, 3, 4, 5, 6, 7, 8, 16}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K,     GGML_TYPE_F32, 248320, bs, 5120, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K_SOA, GGML_TYPE_F32, 248320, bs, 5120, {1, 1}, {1, 1}));
     }
@@ -10778,7 +10796,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // Stored UD-format SoA readers: the two FFN orientations across widths (perf/ud-model.md step 12),
     // plus the K=6144 attn_output shape (stored iq4_xs rows are 64-byte aligned there: step 14)
     for (ggml_type t : {GGML_TYPE_IQ4_XS_SOA, GGML_TYPE_Q4_K_SOA, GGML_TYPE_Q5_K_SOA, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
-        for (int bs : {1, 2, 3, 4, 5, 6, 7, 8, 512}) {
+        for (int bs : {1, 2, 3, 4, 5, 6, 7, 8, 16, 512}) {
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 17408, bs,  5120, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32,  5120, bs, 17408, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32,  5120, bs,  6144, {1, 1}, {1, 1}));
@@ -10787,15 +10805,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // the stored types at the attention projections the census ranks (attn_qkv 10240, attn_gate 6144, attn_q 12288 rows;
     // 2026-10-24 census: NO PERF CASE on 9 ud rows worth 3-7 ms per round each), decode widths + the prefill ubatch
     for (ggml_type t : {GGML_TYPE_IQ4_XS_SOA, GGML_TYPE_Q4_K_SOA, GGML_TYPE_Q5_K_SOA}) {
-        for (int bs : {1, 2, 3, 4, 5, 6, 7, 8, 512}) {
+        for (int bs : {1, 2, 3, 4, 5, 6, 7, 8, 16, 512}) {
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 10240, bs,  5120, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32,  6144, bs,  5120, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 12288, bs,  5120, {1, 1}, {1, 1}));
         }
     }
     // the UD file stores the two GDN a/dt projections (5120 -> 48) in q8_0: 96 calls per round (2026-10-24 census)
-    for (int bs : {1, 2, 3, 4, 5, 6, 7, 8, 512}) {
+    for (int bs : {1, 2, 3, 4, 5, 6, 7, 8, 16, 512}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 48, bs, 5120, {1, 1}, {1, 1}));
+    }
+    // the ud file's block-format k/v projections (5120 -> 1024, q5_K / q6_K) at verify width 16 (2026-11-12 census)
+    for (ggml_type t : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 1024, 16, 5120, {1, 1}, {1, 1}));
     }
 
     // small-ne01 verify shapes from the 27B round decomposition (GDN a/dt, conv, kv, q slices)

@@ -4260,7 +4260,11 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx, ggml_tensor 
     // formats (q6_K incl. the lm_head, q3_K, iq4_nl, iq3_s, q8_0) keep their routes - the KLD attribution probe
     static const char * env_gen_types = getenv("GGML_MM_SKINNY_GEN_TYPES");
     const bool gen_kq_only = env_gen_types && strcmp(env_gen_types, "kq") == 0;
-    const bool generic_skinny = env_mm_skinny_gen > 0 && ne11 >= std::max(2, env_mm_skinny_gen) && ne11 <= 8 &&
+    // GGML_MM_SKINNY_GEN_N16=1: 9..16 columns of the same formats take the 16-column generic tile
+    // (kernel_mul_mm_skinny_n16_t) instead of the 64x32 mul_mm tile (perf/ud-skinny-n16.md)
+    static const int env_gen_n16 = getenv("GGML_MM_SKINNY_GEN_N16") ? atoi(getenv("GGML_MM_SKINNY_GEN_N16")) : 0;
+    const bool gen_n16 = env_gen_n16 != 0 && ne11 > 8 && ne11 <= 16;
+    const bool generic_skinny = env_mm_skinny_gen > 0 && ne11 >= std::max(2, env_mm_skinny_gen) && (ne11 <= 8 || gen_n16) &&
                                 ne00 % 64 == 0 && ne00 % ggml_blck_size(op->src[0]->type) == 0 &&
                                 (t0base == GGML_TYPE_Q4_K  || t0base == GGML_TYPE_Q5_K  || t0base == GGML_TYPE_IQ4_XS ||
                                  (!gen_kq_only &&
@@ -4273,7 +4277,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx, ggml_tensor 
         !ggml_is_transposed(op->src[0]) &&
         !ggml_is_transposed(op->src[1]) &&
         props_dev->has_simdgroup_mm &&
-        ne00 % 32 == 0 && ne11 <= env_mm_skinny_max) {
+        ne00 % 32 == 0 && (ne11 <= env_mm_skinny_max || (generic_skinny && gen_n16))) {
         // optionally read the deinterleaved side copy (repack infra from the mv probe)
         ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
         uint64_t nb01_eff = nb01;
@@ -4308,7 +4312,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx, ggml_tensor 
         auto pipeline = ks && ks_q4s ? ggml_metal_library_get_pipeline_mul_mm_skinny_soa_ks(lib, op, ks, ksm) :
                         use_n16      ? ggml_metal_library_get_pipeline_mul_mm_skinny_soa_n16(lib, op) :
                         repack_soa   ? ggml_metal_library_get_pipeline_mul_mm_skinny_soa(lib, op) :
-                                       ggml_metal_library_get_pipeline_mul_mm_skinny(lib, op, use_di, halfb, ks);
+                                       ggml_metal_library_get_pipeline_mul_mm_skinny(lib, op, use_di, halfb, ks, generic_skinny && gen_n16);
 
         ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(op->src[1]);
         if (halfb_twin) {
