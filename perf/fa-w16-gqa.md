@@ -30,7 +30,7 @@ Widths 4 and 8 are unchanged to the microsecond-level noise (184 / 341 us at 8K,
 | ud | 8 | 14.41 / 14.41 | 362.5 / 362.5 | 13.55 | `ce826d8a3cbd` |
 | ud | 16 | 14.33 / 14.33 | 364.5 / 364.3 | 11.58 (-2.0) | `ce826d8a3cbd` |
 
-At 8K attention is 6% of the wide round and the 1-2 ms the route saves does not reach the wall: the flag arm reads 0.5% SLOWER on both lines in both pairs (order was control first both times; not resolved, and not worth resolving at this size). Texts are the pinned-depth records of both lines.
+At 8K attention is 6% of the wide round and the 1-2 ms the route saves does not reach the wall: the flag arm reads 0.5% SLOWER on both lines in both pairs (+1.0 ms q4, +1.9 ms ud; run order control / flag / control / flag and the controls repeat to 0.2 ms, so it is not drift). The serialized attention time went down and the wall went up: an interaction with the ops it shares a concurrency group with, not looked into. If width-16 rounds at short context ever matter, a KV-extent gate like `GGML_FA_GQA_WMIN_KVMIN` is the form; the crossover is somewhere between 8K and 200K and is not measured. Texts are the pinned-depth records of both lines.
 
 200K (`run-fa-prefill-200k.sh`, restore of `ud-200k` through a slot directory holding only the save and its `.ckpt` - the `.dft`/`.spec` pair belongs to DFlash2 - plus 4035 prefilled tokens, DSpine pinned depth 15, 300 tokens, tags `faw16-200k-nov12-*`; control / flag / profiled pair / control / flag):
 
