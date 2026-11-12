@@ -188,6 +188,28 @@ Stricter triggers (two or three full rounds in a row, a confidence floor on the 
 
 **Reading.** The offline model is about five points kinder than the live run (+1.4% against -3.8%), and even a wide round as cheap as a width-8 round reads only +6% offline. The ceiling I quoted earlier (+9% for a perfect choice) is not reachable from the confidence signal: on agent text the long runs are too rare. **Parked: no deep tier, and no reason on this evidence to build a 16-column kernel for ud.** What could reopen it: a workload dominated by code blocks or boilerplate (code was +14% here, JSON committed 13 per round on the cold prompt).
 
+### Evict-first measured, and where the deep tier DOES pay: file-writing tool calls (2026-11-12, 01:00-02:00)
+
+**`LLAMA_DRAFT_EVICT_FIRST=1`** (`exp/drafter-evict-first` `fdd376566`, cherry-picked here as `ff3443196`):
+- Functional, the pick's drafter, ud, pinned depth 7, `pilot10` turns 0-14, LV=5 (`evict-nov11-ud-{off,on}`): rebuilds 13 -> 0, lattice sync 13.63 ms both, 27.97 -> 28.31 t/s, accepted counts identical on 11 turns and off by one on 3, text identical on 14 of 15 turns (the last differs; margin at the fork NOT checked).
+- Functional, DSpine window 8192, turns 0-19 (`evict-nov12-ud-dspine-fn`): 0 rebuilds, lattice sync 13.0 -> 13.8 ms as the window fills, draft call 14.6 ms = sync + submit (the 4 ms per round that was the amortized rebuild is gone).
+- Under the controller, DSpine window 8192, ud, two alternating passes (`evict-nov12-ud-dspine-{off,on}-p{1,2}`): off 31.13 / 30.84, on 31.62 / 32.08 t/s = **+2.8% on the means** (the rebuild was 2.4% of the decode time; passes vary ~1%). With it DSpine is ~31.9 t/s against the pick's 29.7 on this session. Not measured on q4, nor with the pick's own drafter under the controller. Not gated: no mint arms, no multi-slot, no slot restore.
+
+**The editing session at pinned depth 15** (`dspine-calib-nov12-q4-edit11`: q4, DSpine, the 16-column tile, `DFLASH_CONF_LOG=1`, 46 turns, 24042 tokens). Rounds assigned to a segment by counting committed tokens inside each turn (approximate):
+
+| segment | rounds | committed / round | all 15 accepted | 11 or more |
+|---|--:|--:|--:|--:|
+| thinking | 2369 | 5.60 | 9.8% | 14.1% |
+| prose | 500 | 5.59 | 8.4% | 15.0% |
+| inside a turn's `write_file` / `edit_file` calls | 502 | 12.92 | 66.9% | 73.3% |
+| other tool calls | 90 | 11.82 | 44.4% | 63.3% |
+
+Share of generated characters by session (from the scripts): fenced code 7% / 3% / 1% of `pilot10` / `edit11` / `long29`, tool-call arguments 4% / 20% / 8% (`write_file` alone 12101 and 17230 characters in the two editing sessions), thinking 56% / 65% / 80%. **Agents write code through tool-call arguments, not fences**: a fence gate would switch on for 1-3% of the output; the file-writing rounds are 15% of `edit11`'s rounds and 27% of its tokens.
+
+Priced offline on this trace (`perf/spec-ev-sim.py` form, live costs 102 / 144 / 247 ms): {3,7} 37.2 t/s; the deep tier as built 41.1 (+10%; +13% at 228 ms; halves +5.6 / +13.9%); the deep tier only inside tool calls 40.2 (+8%; file-writing rounds 50.5 -> 58.6 t/s). The same simulator read +1.4% on `pilot10` where live gave -3.8%, and its optimism was in thinking and prose - the reason to prefer the gated form. Detection is exact at the token level (`<tool_call>` ... `</tool_call>` and the tool name); nothing in the server does it today (`session.py` counts fences client-side; the server's output parser knows reasoning / content / tool call but the decode loop does not see it). **Live check queued: `edit11` on q4, {3,7} against the deep tier as built, two passes (`dspine-ev15-nov12-q4-edit11-*`).** The gate is not written.
+
+**How good the confidence is** (the `pilot10` depth-15 trace, 15664 positions whose prefix was accepted): AUC 0.87 (0.86-0.89 by position group, no fade with depth); mean confidence 0.868 against 0.808 accepted (ECE 0.060; position 1 0.021, positions 2+ ~0.07); worst band 0.8-0.95 (-13..-14 points), top bin >= .999 = 0.994. Raw products overpredict (all 7: 0.34 vs 0.22; all 15: 0.12 vs 0.06) - the controller's table lookup removes that; with rates fitted per fine bin the product is right on average (all 15: 0.059 vs 0.059; all 7: 0.214 vs 0.217), so the independence in the chain holds. Round-level AUC for "all 7" / "11+ of 15": product 0.91 / 0.94, mean 0.91 / 0.94, min 0.88 / 0.87, min top-2 margin 0.85 / 0.84.
+
 ### The defect the replay found: a causal drafter aborted at the first window re-injection (`5a466a314`)
 
 Turn 2 (context 1580 > sink 64 + window 1024): `init: sequence 0 positions are not continuous`, then `GGML_ASSERT(rc == 0 && "DFlash: sink+window re-injection failed")`. `llama_decode` allowed position gaps only for NON-causal embedding batches (`pos_gaps_ok`); DSpine sets causal attention on the drafter context. A DFlash drafter's embedding batches only project and inject K/V, no attention runs, so the gap is harmless either way: `pos_gaps_ok` now also holds for `LLM_ARCH_DFLASH`. The cold prompts (< 1088 tokens) never reached the window; the first run of the smoke prompt list should have included an 8K prompt. After: benchprompt (8297 tokens) ud f16 depth 7 = `9c53aaade052`, the mint's text.
