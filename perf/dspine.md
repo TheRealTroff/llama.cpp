@@ -210,6 +210,40 @@ Priced offline on this trace (`perf/spec-ev-sim.py` form, live costs 102 / 144 /
 
 **How good the confidence is** (the `pilot10` depth-15 trace, 15664 positions whose prefix was accepted): AUC 0.87 (0.86-0.89 by position group, no fade with depth); mean confidence 0.868 against 0.808 accepted (ECE 0.060; position 1 0.021, positions 2+ ~0.07); worst band 0.8-0.95 (-13..-14 points), top bin >= .999 = 0.994. Raw products overpredict (all 7: 0.34 vs 0.22; all 15: 0.12 vs 0.06) - the controller's table lookup removes that; with rates fitted per fine bin the product is right on average (all 15: 0.059 vs 0.059; all 7: 0.214 vs 0.217), so the independence in the chain holds. Round-level AUC for "all 7" / "11+ of 15": product 0.91 / 0.94, mean 0.91 / 0.94, min 0.88 / 0.87, min top-2 margin 0.85 / 0.84.
 
+### What a width-16 round looks like: the census (2026-11-12, owner: "We should at least know what it looks like")
+
+`census-nov12-w16` (`run-w8-decomp.sh`, benchprompt 8K, Turbo4, DSpine pinned depth 15 / 7, `GGML_MM_SKINNY_N16=1 LLAMA_DRAFT_WINDOW=8192`; texts = the pinned depth-7 records on both lines, q4 `86213d038a29`, ud `ce826d8a3cbd`). Round = GPU wait + draft call: q4 129 -> 206 ms (width 8 -> 16), ud 160 -> 363 ms.
+
+Serialized GPU ms per verify round by bucket (m1 = target, m2 = drafter):
+
+| bucket | q4 w8 | q4 w16 (tile) | ratio | ud w8 | ud w16 (generic) | ratio |
+|---|--:|--:|--:|--:|--:|--:|
+| target large matmuls | 92.1 | 144.7 | 1.57 | 118.0 | 285.0 | 2.4 |
+| target attention | 6.0 | 12.6 | 2.12 | 5.9 | 13.4 | 2.28 |
+| target vocab head | 4.0 | 6.6 | 1.68 | 5.9 | 13.0 | 2.19 |
+| target recurrent (GDN) | 5.6 | 9.4 | 1.67 | 5.7 | 9.9 | 1.75 |
+| target small matmuls (plain q4_0 / q8_0) | 9.6 | 9.6 | 0.99 | 8.6 | 16.4 | 1.91 |
+| target elementwise + state copies | 6.0 | 10.6 | 1.77 | 6.2 | 11.6 | 1.89 |
+| drafter (matmuls + head + attention) | 14.6 | 23.3 | 1.6 | 16.0 | 28.8 | 1.8 |
+| TOTAL | 137.8 | 216.9 | 1.57 | 170.4 | 383.7 | 2.25 |
+
+Against the memory rate (`census-groups.py`, group walls from `GGML_METAL_PROFILE=2`, floor = the round's bytes at 252 GB/s):
+
+| | q4 w8 | q4 w16 | ud w16 |
+|---|--:|--:|--:|
+| bytes moved per round | 25.1 GB | 26.0 GB | 28.4 GB |
+| sum of group walls | 123.9 ms | 204.0 ms | 374.6 ms |
+| byte floor / walls | 0.80 | 0.51 | 0.30 |
+| aggregate rate | 203 GB/s | 127 GB/s | 76 GB/s |
+| large matmul groups, floor / wall | 0.52-0.76 | 0.37-0.45 | 0.15-0.25 |
+| serialized / walls (what concurrency hides) | 1.11 | 1.06 | 1.02 |
+
+Per call, q4 width 8 -> 16: the 5120x17408 pair 554 -> 930 us (1.68x), 17408x5120 350 -> 531 (1.52x), 6144x5120 138 -> 196 (1.41x), the vocab head 3.78 -> 6.39 ms (1.69x), attention 359 -> 766 us (2.13x; floor / wall 0.10 -> 0.05, compute-bound), 595 plain conv-state copies per round at 5 us (3.0 ms; 48 convs absorb 8 each).
+
+Reading: **the wide round is the matmuls (two thirds of it) and they are no longer near the memory rate.** At width 8 the tile streams weights at 130-190 GB/s; the 16-column tile reads the same bytes at 94-114 GB/s because it does twice the arithmetic per byte. Nothing beside it is a cheap win (attention +6.7 ms, state copies + conv +5, GDN +3.8). On ud the generic tile at 16 columns runs at 37-63 GB/s: a ud 16-column tile at q4's efficiency would take the ud wide round from ~365 to roughly 250 ms. The per-kernel layer (instruction counts, spill, stall) for q4 width 16 is queued.
+
+**A profiler defect found on the way (`7f68bd448`):** `GGML_METAL_PROFILE=1` stopped ENCODING a command buffer after 2048 ops (its sample buffer's capacity), so the rest of the range never ran - garbage text at verify width 16, where a command buffer passes that. Sample buffers are chained now. `metalprof-buckets.py` takes `CENSUS_DECODE_WMAX=16` (the decode / prefill split was a fixed 8 columns; `census-groups.py` and `kernel-census.py` follow it).
+
 ### The defect the replay found: a causal drafter aborted at the first window re-injection (`5a466a314`)
 
 Turn 2 (context 1580 > sink 64 + window 1024): `init: sequence 0 positions are not continuous`, then `GGML_ASSERT(rc == 0 && "DFlash: sink+window re-injection failed")`. `llama_decode` allowed position gaps only for NON-causal embedding batches (`pos_gaps_ok`); DSpine sets causal attention on the drafter context. A DFlash drafter's embedding batches only project and inject K/V, no attention runs, so the gap is harmless either way: `pos_gaps_ok` now also holds for `LLM_ARCH_DFLASH`. The cold prompts (< 1088 tokens) never reached the window; the first run of the smoke prompt list should have included an 8K prompt. After: benchprompt (8297 tokens) ud f16 depth 7 = `9c53aaade052`, the mint's text.
