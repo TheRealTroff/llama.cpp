@@ -19795,6 +19795,186 @@ template [[host_name("kernel_mul_mm_skinny_iq3_s_f32_fp")]]  kernel mul_mm_skinn
 template [[host_name("kernel_mul_mm_skinny_iq4_nl_f32_fp")]] kernel mul_mm_skinny_t kernel_mul_mm_skinny_t<block_iq4_nl, 2,     float, dequantize_iq4_nl>;
 template [[host_name("kernel_mul_mm_skinny_iq4_xs_f32_fp")]] kernel mul_mm_skinny_t kernel_mul_mm_skinny_t<block_iq4_xs, QK_NL, float, dequantize_iq4_xs>;
 
+// 16-column form of the generic skinny tile for verify widths 9..16 (GGML_MM_SKINNY_GEN_N16=1, perf/ud-skinny-n16.md):
+// one weight stream and one dequantized A tile feed two 8-column B tiles, as kernel_mul_mm_skinny_q4_0_soa_n16_f32 does
+// for the q4_0 SoA rows. tile: 32 rows x 16 cols, K-slice 64; 64 threads / 2 simdgroups, each SG: 16 rows x 16 cols.
+// Half operands, float accumulators, 8-K MMA steps in ascending K: the mul_mm tile's arithmetic per output element.
+template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &)>
+kernel void kernel_mul_mm_skinny_n16_t(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+
+    constexpr int NR0 = 32;
+    constexpr int NR1 = 16;
+    constexpr int NK  = 64;
+
+    threadgroup half * sa = (threadgroup half *)(shmem);                // NR0 x NK halves: 4096 B
+    threadgroup half * sb = (threadgroup half *)(shmem + 2*NR0*NK);     // NK x NR1 halves: 2048 B
+
+    const int im = tgpig.z;
+    const int r0 = tgpig.y*NR0;
+    const int r1 = tgpig.x*NR1;
+
+    const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
+    const short nr1 = (args.ne1 - r1 < NR1) ? (args.ne1 - r1) : NR1;
+
+    const short ar  = tiitg/2;
+    const short il0 = tiitg%2;
+    const short lr0 = ar < nr0 ? ar : nr0 - 1;
+
+    const int i12 = im % FC_mul_mm_ne12;
+    const int i13 = im / FC_mul_mm_ne12;
+
+    const uint64_t offset0 = (i12/FC_mul_mm_r2)*args.nb02 + (i13/FC_mul_mm_r3)*args.nb03;
+
+    device const block_q * xrow  = (device const block_q *)(src0 + args.nb01*(r0 + lr0) + offset0);
+    device const char    * xrowc = src0 + args.nb01*(r0 + lr0) + offset0;
+    int kx = 32*il0; // this thread's first A element of the current slice
+
+#define SKN16_DEQ(KX, OFF, REG) \
+    if (FC_mul_mm_soa) { dequantize_soa_mm((device const block_q *) nullptr, xrowc, args.ne00, (KX)/(16*nl), (short) (((KX)/16)%nl + (OFF)), REG); } \
+    else               { dequantize_func(xrow + (KX)/(16*nl), ((KX)/16)%nl + (OFF), REG); }
+#define SKN16_DEQ2(KX, REGA, REGB) \
+    if (FC_mul_mm_q6k_v == 1 && FC_mul_mm_soa)      { dequantize_soa_pair((device const block_q *) nullptr, xrowc, args.ne00, (KX)/(16*nl), (short) (((KX)/16)%nl), REGA, REGB); } \
+    else if (FC_mul_mm_q6k_v == 1)                  { dequantize_block_pair(xrow + (KX)/(16*nl), (short) (((KX)/16)%nl), REGA, REGB); } \
+    else if (FC_mul_mm_soa && FC_mul_mm_kq2_v == 1) { dequantize_soa_mm_pair((device const block_q *) nullptr, xrowc, args.ne00, (KX)/(16*nl), (short) (((KX)/16)%nl), REGA, REGB); } \
+    else { SKN16_DEQ(KX, 0, REGA); SKN16_DEQ(KX, 1, REGB); }
+
+    // B stage: 4 threads per column, 16 activations each
+    const short bcol = (short)(tiitg/4) < nr1 ? (short)(tiitg/4) : nr1 - 1;
+    const short bsx  = tiitg%4;
+
+    // byte pointer: f32 activations (nb10 = 4) or, with FC_mul_mm_sk_halfb, the half copy (the host passes nb10 = 2)
+    device const char * y = src1
+        + args.nb13*i13
+        + args.nb12*i12
+        + args.nb11*(r1 + bcol)
+        + args.nb10*(16*bsx);
+
+    simdgroup_half8x8 ma[2];
+    simdgroup_half8x8 mb[2];
+
+    // mc[0]: rows 0-7 x cols 0-7, mc[1]: rows 8-15 x cols 0-7, mc[2]/mc[3]: the same rows x cols 8-15
+    simdgroup_float8x8 mc[4];
+    mc[0] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    mc[1] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    mc[2] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    mc[3] = make_filled_simdgroup_matrix<float, 8>(0.f);
+
+    // prefetch slice 0
+    half4x4 ta0;
+    half4x4 ta1;
+    SKN16_DEQ2(kx, ta0, ta1);
+    kx += NK;
+
+    for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        threadgroup half4 * pa = (threadgroup half4 *)(sa + ar*NK + 32*il0);
+        pa[0] = ta0[0];
+        pa[1] = ta0[1];
+        pa[2] = ta0[2];
+        pa[3] = ta0[3];
+        pa[4] = ta1[0];
+        pa[5] = ta1[1];
+        pa[6] = ta1[2];
+        pa[7] = ta1[3];
+
+        // the activations rounded through half in every form (f16y)
+        threadgroup half * sbp = sb + (16*bsx)*NR1 + tiitg/4;
+        if (FC_mul_mm_sk_halfb) {
+            device const half4 * y4h = (device const half4 *) y;
+            const half4 v0 = y4h[0];
+            const half4 v1 = y4h[1];
+            const half4 v2 = y4h[2];
+            const half4 v3 = y4h[3];
+            sbp[ 0*NR1] = v0.x; sbp[ 1*NR1] = v0.y; sbp[ 2*NR1] = v0.z; sbp[ 3*NR1] = v0.w;
+            sbp[ 4*NR1] = v1.x; sbp[ 5*NR1] = v1.y; sbp[ 6*NR1] = v1.z; sbp[ 7*NR1] = v1.w;
+            sbp[ 8*NR1] = v2.x; sbp[ 9*NR1] = v2.y; sbp[10*NR1] = v2.z; sbp[11*NR1] = v2.w;
+            sbp[12*NR1] = v3.x; sbp[13*NR1] = v3.y; sbp[14*NR1] = v3.z; sbp[15*NR1] = v3.w;
+        } else {
+            device const float4 * y4 = (device const float4 *) y;
+            const half4 v0 = (half4) y4[0];
+            const half4 v1 = (half4) y4[1];
+            const half4 v2 = (half4) y4[2];
+            const half4 v3 = (half4) y4[3];
+            sbp[ 0*NR1] = v0.x; sbp[ 1*NR1] = v0.y; sbp[ 2*NR1] = v0.z; sbp[ 3*NR1] = v0.w;
+            sbp[ 4*NR1] = v1.x; sbp[ 5*NR1] = v1.y; sbp[ 6*NR1] = v1.z; sbp[ 7*NR1] = v1.w;
+            sbp[ 8*NR1] = v2.x; sbp[ 9*NR1] = v2.y; sbp[10*NR1] = v2.z; sbp[11*NR1] = v2.w;
+            sbp[12*NR1] = v3.x; sbp[13*NR1] = v3.y; sbp[14*NR1] = v3.z; sbp[15*NR1] = v3.w;
+        }
+
+        y += NK*args.nb10;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // prefetch slice t+1 while the MACs below run
+        if (loop_k + NK < args.ne00) {
+            SKN16_DEQ2(kx, ta0, ta1);
+            kx += NK;
+        }
+#undef SKN16_DEQ
+#undef SKN16_DEQ2
+
+        threadgroup const half * lsma = sa + 16*sgitg*NK;
+
+        FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
+            simdgroup_barrier(mem_flags::mem_none);
+
+            simdgroup_load(ma[0], lsma + 8*ik,        NK,  0, false);
+            simdgroup_load(ma[1], lsma + 8*NK + 8*ik, NK,  0, false);
+            simdgroup_load(mb[0], sb + 8*ik*NR1,      NR1, 0, false);
+            simdgroup_load(mb[1], sb + 8*ik*NR1 + 8,  NR1, 0, false);
+
+            simdgroup_barrier(mem_flags::mem_none);
+
+            simdgroup_multiply_accumulate(mc[0], ma[0], mb[0], mc[0]);
+            simdgroup_multiply_accumulate(mc[1], ma[1], mb[0], mc[1]);
+            simdgroup_multiply_accumulate(mc[2], ma[0], mb[1], mc[2]);
+            simdgroup_multiply_accumulate(mc[3], ma[1], mb[1], mc[3]);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // temp_all: [32 rows][16 cols] floats = 2048 B
+    threadgroup float * temp_all = (threadgroup float *) shmem;
+
+    simdgroup_store(mc[0], temp_all + (16*sgitg + 0)*NR1,     NR1, 0, false);
+    simdgroup_store(mc[1], temp_all + (16*sgitg + 8)*NR1,     NR1, 0, false);
+    simdgroup_store(mc[2], temp_all + (16*sgitg + 0)*NR1 + 8, NR1, 0, false);
+    simdgroup_store(mc[3], temp_all + (16*sgitg + 8)*NR1 + 8, NR1, 0, false);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0) {
+        for (short j = tiitg; j < nr1; j += 32) {
+            device float * D = (device float *) dst + r0 + (r1 + j)*args.ne0 + im*args.ne1*args.ne0;
+
+            for (short i = 0; i < nr0; ++i) {
+                D[i] = temp_all[i*NR1 + j];
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mm_skinny_n16_t<block_q8_0, 2, dequantize_q8_0>) mul_mm_skinny_n16_t;
+
+template [[host_name("kernel_mul_mm_skinny_n16_q8_0_f32")]]   kernel mul_mm_skinny_n16_t kernel_mul_mm_skinny_n16_t<block_q8_0,   2,     dequantize_q8_0>;
+template [[host_name("kernel_mul_mm_skinny_n16_q3_K_f32")]]   kernel mul_mm_skinny_n16_t kernel_mul_mm_skinny_n16_t<block_q3_K,   QK_NL, dequantize_q3_K>;
+template [[host_name("kernel_mul_mm_skinny_n16_q4_K_f32")]]   kernel mul_mm_skinny_n16_t kernel_mul_mm_skinny_n16_t<block_q4_K,   QK_NL, dequantize_q4_K>;
+template [[host_name("kernel_mul_mm_skinny_n16_q5_K_f32")]]   kernel mul_mm_skinny_n16_t kernel_mul_mm_skinny_n16_t<block_q5_K,   QK_NL, dequantize_q5_K>;
+template [[host_name("kernel_mul_mm_skinny_n16_q6_K_f32")]]   kernel mul_mm_skinny_n16_t kernel_mul_mm_skinny_n16_t<block_q6_K,   QK_NL, dequantize_q6_K>;
+template [[host_name("kernel_mul_mm_skinny_n16_iq3_s_f32")]]  kernel mul_mm_skinny_n16_t kernel_mul_mm_skinny_n16_t<block_iq3_s,  QK_NL, dequantize_iq3_s>;
+template [[host_name("kernel_mul_mm_skinny_n16_iq4_nl_f32")]] kernel mul_mm_skinny_n16_t kernel_mul_mm_skinny_n16_t<block_iq4_nl, 2,     dequantize_iq4_nl>;
+template [[host_name("kernel_mul_mm_skinny_n16_iq4_xs_f32")]] kernel mul_mm_skinny_n16_t kernel_mul_mm_skinny_n16_t<block_iq4_xs, QK_NL, dequantize_iq4_xs>;
+
 // skinny mm over deinterleaved q4_0 weights (GGML_MM_SKINNY=1 + GGML_MV_REPACK=1):
 // per-row layout [d x nblk][pad16][qs x nblk]; qs loads are two aligned 8-byte ushort4s
 inline void dequantize_q4_0_reg(thread const ushort * qs, half dh, short il, thread half4x4 & reg) {

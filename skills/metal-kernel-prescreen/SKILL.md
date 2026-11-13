@@ -795,3 +795,58 @@ A matmul that runs alone in its concurrency group pays a fixed part per dispatch
 6. **Scale the round gain by the share of rounds that run the routed widths.** -3..-4% of the width-8 round was +0.8..0.9% at
    the picks on the standard prompt (wide rounds 18-26% of round time) and ~0.3% on a prompt where the controller rarely
    goes wide. Read `k hist` and the cost line before quoting a pick-level number for any width-6..8 lever.
+
+## Widening a tuned tile to more columns: read the incumbent's route first, and aim for bitwise identity to it (2026-11-12, `perf/ud-skinny-n16.md`)
+
+The ud line had no matmul tile for 9..16 columns. A 16-column form of the generic skinny tile took the pinned width-16 round
+from 348.6 to 216 ms, bitwise identical. What carried over as method:
+
+1. **Find what runs at the width today before sizing anything** (the pipeline getter and the route conditions, then the
+   pipeline name in a `test` run). Here it was the 64x32 prefill tile with the bounds-checked store: MMA work for 32 columns to
+   produce 9..16, behind a cast and a concurrency reset per op. The waste was the route, as with the wide attention the day before
+   (`perf/fa-w16-gqa.md`); a census row that reads 2.4x its narrower call is a route question first.
+2. **Two MMA tiles of different shape can be bitwise identical.** Half x half products into float accumulators, 8-K MMA steps in
+   ascending K, the same dequant function under the same function constants, activations rounded through half: the per-element
+   arithmetic does not depend on the tile, and not on the operand order either (the mul_mm tile computes B x A, the skinny tile
+   A x B; 1852 of 1852 seeded dumps). So on a line whose mul_mm tile accumulates in float, a skinny tile at a new width is class
+   BI, not a numerics change. It is NOT so where the mul_mm tile accumulates in half (the q4 line's `GGML_MM_ACC_HALF`). Check
+   which accumulator the incumbent uses before promising either.
+3. **Write the wider form as its own template**, not as a column parameter on the tuned kernel: the tuned kernels' source stays
+   untouched, and "flag off = prod" is then a dump comparison instead of an instruction-stream audit. When the eval list grew,
+   compare the old binary's dumps with the new flag-off set as a multiset of content hashes (indices shift).
+4. **The pipeline getter owns every lever constant.** Reuse it with a flag (base name, `nr1`, `smem`) so the new tile inherits
+   the pair readers and scale forms; switch off, in the getter, the forms the new template does not implement (a staged table,
+   a float-product variant, split-K) instead of trusting the env not to carry them.
+5. **Identity cases need the shapes the route can meet**: every column count of the range, a tail row count below one tile, a
+   row count below one simdgroup (48), the block formats beside the stored ones, and folded batches (`nr = {3,1}` with n = 4
+   = 12 columns). A form `test-backend-ops` cannot reach (the f16 twin as the B source) is covered only end to end: pin the
+   depth, compare the sha, and grep the server log at `-lv 5` for the `_hb=1` pipeline.
+6. **Multi-sequence graphs at the new width need the slot budget lifted** (`LLAMA_SPEC_SLOT_BUDGET=16`, pinned depth 3 or 4 at
+   three slots = 12 or 15 columns): the standard multi-slot gate runs 6 columns and never reaches a 9..16 route. PASS = the same
+   sha per slot with the flag off and on.
+7. **A per-call forecast from a sibling kernel's ratio was pessimistic, and the in-graph gain beat the isolated one**: q4's
+   width-16 / width-8 ratio (1.5-1.7) forecast 0.63-0.72 per call, ud measured 0.57-0.64 (its heavier dequant amortizes over
+   twice the columns), and the round lost 4 ms more than the matmul rows did because the incumbent's casts and resets went too.
+   When the incumbent carries per-op side dispatches, say so in the forecast.
+8. Harness facts: the full `MUL_MAT` eval suite is 13 minutes per arm under a pick env (run identity pairs detached);
+   `test-backend-ops perf` prints no pipeline name; in a `test` log the compile lines are not next to their case (stdout is
+   block-buffered into the file, stderr is not) - count pipelines, do not attribute them by position. And the census join needs
+   every always-set function constant defaulted in `agx-cost-dataset.py` (`'hb': 0` was missing: the 8-column tile still
+   matched, the 16-column one read "profile does not match this binary" on all ten rows).
+
+## Pricing a multi-stream policy: measure the window in which every stream generates (2026-11-13, `perf/ud-skinny-n16.md`)
+
+A kernel that makes a wider verify cheap is worth what the scheduler does with it, and the two obvious multi-stream numbers both
+mislead. Tokens over the phase wall is set by the slowest stream; the sum of per-stream t/s includes each stream's tail with fewer
+slots generating. On the first slot-budget table they disagreed by 19 points at four slots.
+
+- Use the window from the first token of the last stream to start to the last token of the first to finish, and count every
+  stream's tokens inside it (`slot-mix-driver.py` writes it as `steady`). Report the per-stream rates inside the same window:
+  a deeper shared verify moves time from the streams that accept little to the ones that accept a lot (+13..+35% against -10%).
+- Keep the streams the same length (a prompt that stops early ends the window; put it last so only the widest arm runs it).
+- Run the pinned-depth ladder beside the controller arms. When the controller reads far below the pinned arm of the same verify
+  depth, the policy and the controller disagree somewhere: here a budget cap of 4 against verify widths {3,7} drafted tokens that
+  were never verified and read -14% where the pinned depth read +12%.
+- These arms repeat to the token here (same accepted counts and texts across reps), so a second rep buys nothing; spend the
+  time on another slot count.
+

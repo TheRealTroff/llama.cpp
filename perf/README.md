@@ -71,6 +71,35 @@ PASS on both lines. Both against the references re-recorded this evening (below)
   With the split off the DSpine manifest alone moves q4 mixed/txt-prose and three ud one-slot vision rows (one run).
 - `run-vision-multislot.sh` now arms the sync guard and fails on a missing row (it printed PASS over a hung server).
 
+**2026-11-13: TWO DRAFTER-SIDE DEFECTS IN PROD, fixed on `exp/ud-skinny-n16`, NOT YET ON PROD (`perf/ud-skinny-n16.md`).** Texts are
+right in both; only acceptance and speed are hit, which is why every sha gate passed.
+(1) **~~Mixed-size `--ctx-seq-sizes` layouts~~ `--ctx-seq-sizes` layouts with a slot under 8704 cells beside a larger one (8192 executors
+beside a coordinator; 12288 executors are NOT hit), DSpine drafter (since the Nov 12 adoption, both lines):** every slot but slot 0
+drafts from an empty cache - the drafter's sliding-window attention path did not pass the packed cache's per-stream offset. The
+file's window (8192; DFlash2's is 2048) sizes the drafter cache per slot, and the adoption made that list mixed-size; DFlash2 has
+the same defect under 2560 cells (measured on prod's binary, `ud-skinny-n16.md` "Cause"). ud,
+102400 + 3 x 8192: executors 9/189, 10/188, 4/201 accepted at 7.4 t/s (four equal slots: 92/113 at 12.7). The Nov 12 mint's long
+multi-slot arm shows it (7.5 t/s, 4 of 201) and printed PASS. Fix `bec50c7a6`; `run-multislot-gate.sh` on the branch fails an arm
+under 25% acceptance. One slot and equal-size slots are not affected.
+(2) **Per-token feature rows in ubatch order (older; any drafter):** with per-slot caches, sequences of different lengths in one
+batch (prompts prefilled together, mixed draft blocks) handed every sequence after the first another token's target features or
+lattice row. Fix `8db2c246b`: two slots under the pick draft 716 tokens instead of 870 for the same 358 accepted.
+
+**2026-11-12 night (owner: "I believe we have some work to do at width 9-16 on the UD line"): the ud 16-column matmul tile - BUILT, NOT
+PICKED (`perf/ud-skinny-n16.md`, branch `exp/ud-skinny-n16`).** At 9..16 columns every stored ud format ran the 64x32 prefill tile (MMA
+work for 32 columns, behind a cast and a concurrency reset per op). `GGML_MM_SKINNY_GEN_N16=1` routes them to a 16-column form of the
+generic skinny tile: bitwise identical to that route (1852/1852 seeded dumps; flag off = prod, 1676/1676), per call 0.62-0.70, the
+pinned width-16 round at 8K **348.6 -> 216 ms (-38%)**, width 12 344 -> 205, width 9 340 -> 200, the record text `ce826d8a3cbd` on
+every arm; three slots at 12 and 15 verify columns give the same text per slot. Two `proposed` ud manifest entries (that flag and
+`GGML_MM_SKINNY_N16=1` for the drafter's rows, also bitwise identical under the ud env). With today's pick only prefill tails of 9..16
+tokens reach it; what it opens (the slot budget of 8, a deep controller tier on ud) is listed in the note, not built.
+**2026-11-13 (owner: "let's do 2"): the slot budget re-priced on ud with that tile - MEASURED, NOT PICKED (same note, same branch).** A
+wider multi-slot verify pays from three generating slots on and loses at two. Aggregate t/s while every stream generates: 3 slots
+38.3 -> 43.0, 4 slots 50.0 -> 57.9, 5 slots 50.7 -> 59.1, 6-8 slots +5..+13%; two slots at budget 16 lose 13%. The stream the drafter
+predicts worst runs ~10% slower, and an equal-length batch finishes no sooner. Built: `LLAMA_SPEC_SLOT_BUDGET_WIDE_FROM` (default 4)
+and a controller snap of the budget's cap to a depth it can verify (a cap of 4 against widths {3,7} read -14%); defaults unchanged,
+two slots reproduce to the token, multi-slot gate PASS. `slot-mix-driver.py` reports the all-streams-generating window (`steady`).
+
 **2026-11-12 (owner: "1-3 but hold the mints for now. I want you to have a look at the wide attention first"): THE PICK'S DRAFTER
 IS DSpine - ~~NOT MINTED~~ MINTED the same evening (entry above).** ~~Every t/s record and every controller-arm reference below this entry is DFlash2's until a mint runs.~~
 (1) **Manifest (`perf/pick.sh`, prod `09b94f141`)**: `PICK_DRAFTER` = `Qwen3.8-27B-DSpine-b16-pureQ4_0-SOA-V1-FOLD-UD.gguf` on both

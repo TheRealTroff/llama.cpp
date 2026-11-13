@@ -142,7 +142,7 @@ The perfect choice sends 11-13% of rounds deep at 273 ms. Fixed deep depths neve
 - Pinned depth 15 still loses to pinned depth 7 (34.8 vs 45.3 on this prompt): the deep round has to be a per-round choice.
 - Applying 1.61x to the ud session's acceptance (a proxy: the tile is q4-only, the acceptance is ud's): perfect per-round choice over {3,7,15} = 35.1 t/s with window 8192 against DFlash2's 32.2 over {3,7} (+9%), deep on 10% of rounds; 34.1 (+6%) with window 1024.
 - On q4 the generic route at width 16 left the reference text (`cd03f16041a8`): the fork token's top two are 0.19 log-prob apart ('.' -0.604, ',' -0.798) and widths 9..16 run the prefill-class kernels there (the q4 line's half-accumulate class). Consistent with that class, not proven to be it. With the tile the text is the reference at d11 and d15.
-- ud has no 16-column tile: its skinny kernel is the generic-format one, capped at 8 columns.
+- ~~ud has no 16-column tile: its skinny kernel is the generic-format one, capped at 8 columns.~~ Built 2026-11-12 night (`perf/ud-skinny-n16.md`, `GGML_MM_SKINNY_GEN_N16=1`, branch `exp/ud-skinny-n16`, not picked): bitwise identical to the route it replaces.
 - Registers: the notes' register walls are at widths 6..8 for the register-tile kernels (`ext-at-width7-refuted.md`: 32 accumulators at 8 columns spill, 1.63x worse than skinny; `decode-width-frontier.md`: scalar width 6, 22% stall) and for taller FA tiles (`fa-w8-gqa-tile.md` Form B). The 16-column skinny tile was read as issue-bound, not register-bound.
 
 ### Night of 2026-11-11 (owner: "I think that sounds fantastic. Go for 1-3"): the Q4_0 SoA file, and DSpine against the pick under the controller
@@ -251,7 +251,7 @@ Against the memory rate (`census-groups.py`, group walls from `GGML_METAL_PROFIL
 
 Per call, q4 width 8 -> 16: the 5120x17408 pair 554 -> 930 us (1.68x), 17408x5120 350 -> 531 (1.52x), 6144x5120 138 -> 196 (1.41x), the vocab head 3.78 -> 6.39 ms (1.69x), attention 359 -> 766 us (2.13x; floor / wall 0.10 -> 0.05, compute-bound), 595 plain conv-state copies per round at 5 us (3.0 ms; 48 convs absorb 8 each).
 
-Reading: **the wide round is the matmuls (two thirds of it) and they are no longer near the memory rate.** At width 8 the tile streams weights at 130-190 GB/s; the 16-column tile reads the same bytes at 94-114 GB/s because it does twice the arithmetic per byte. Nothing beside it is a cheap win (attention +6.7 ms, state copies + conv +5, GDN +3.8). On ud the generic tile at 16 columns runs at 37-63 GB/s: a ud 16-column tile at q4's efficiency would take the ud wide round from ~365 to roughly 250 ms. ~~The per-kernel layer is queued.~~
+Reading: **the wide round is the matmuls (two thirds of it) and they are no longer near the memory rate.** At width 8 the tile streams weights at 130-190 GB/s; the 16-column tile reads the same bytes at 94-114 GB/s because it does twice the arithmetic per byte. Nothing beside it is a cheap win (attention +6.7 ms, state copies + conv +5, GDN +3.8). On ud the generic tile at 16 columns runs at 37-63 GB/s: a ud 16-column tile at q4's efficiency would take the ud wide round from ~365 to roughly 250 ms. (Built the same night, `perf/ud-skinny-n16.md`: 348.6 -> 216 ms on that day's control, bitwise identical.) ~~The per-kernel layer is queued.~~
 
 **The per-kernel layer** (`kernel-census.sh`, `CENSUS_DECODE_WMAX=16`, snapshot `kvquant-experiments/census/census-nov12-w16-q4-dec/`; 14 of 16 rows captured - the GDN row partial, CPY has no case filter; perf cases at 16 columns added in `5db61e70f`):
 
@@ -279,7 +279,7 @@ Turn 2 (context 1580 > sink 64 + window 1024): `init: sequence 0 positions are n
 
 ## Open
 
-1. **The owner's decision: is the wide-verify kernel work (widths 9..16, target <= ~270 ms on ud) wanted?** ~~The session corpus replay is the measurement that would say~~ DONE (above): the acceptance is there (+17..23% per round at the full block); the ceiling with tuned kernels and a perfect controller is about +10% on `pilot10`, a real controller less; it needs BOTH the kernels and controller widths past 7. One pass, one session, ud only.
+1. ~~**The owner's decision: is the wide-verify kernel work (widths 9..16, target <= ~270 ms on ud) wanted?**~~ The ud kernel is built (2026-11-12 night, `perf/ud-skinny-n16.md`: 216 ms, proposed, not picked); the controller widths past 7 are still open. The question as it stood: ~~The session corpus replay is the measurement that would say~~ DONE (above): the acceptance is there (+17..23% per round at the full block); the ceiling with tuned kernels and a perfect controller is about +10% on `pilot10`, a real controller less; it needs BOTH the kernels and controller widths past 7. One pass, one session, ud only.
 2. Fidelity against Tencent's runner (above).
 3. ~~`d9006a401` onto prod~~ DONE 2026-11-11 (`7d72a559c`, full gate both lines + q4 replay gate; prod README 2026-11-11 entry).
 4. If DSpine stays: the controller's widths and cost table re-priced for it ({3,7} was fitted to DFlash2), a pure-Q4_0 SoA drafter file against the published Q4_K_M (drafter rows at K-quant routes), the bridge's small ops censused and fused, the converter path, the drafter window re-priced (8192 as trained: +5% committed per round at depth 15 on the session, +1.6 ms drafter; depth 7 and DFlash2 at 2048 not measured).

@@ -734,7 +734,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri(ggml_m
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny(ggml_metal_library_t lib, const ggml_tensor * op, bool di, bool halfb, int ks) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny(ggml_metal_library_t lib, const ggml_tensor * op, bool di, bool halfb, int ks, bool n16) {
     char base[256];
     char name[256];
 
@@ -750,7 +750,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny(gg
     // GGML_MM_SKINNY_GEN_FP=1: the float-product form of the generic tile (every base type but q4_0, whose skinny
     // kernels are their own); float A/B tiles: 8192 + 2048 B of threadgroup memory
     static const bool gen_fp = getenv("GGML_MM_SKINNY_GEN_FP") != nullptr && atoi(getenv("GGML_MM_SKINNY_GEN_FP")) != 0;
-    const bool fp = gen_fp && ggml_metal_soa_base_type(op->src[0]->type) != GGML_TYPE_Q4_0;
+    const bool fp = gen_fp && ggml_metal_soa_base_type(op->src[0]->type) != GGML_TYPE_Q4_0 && !n16;   // the 16-column tile has the half form only
     // the stored q4_K reader's scale form (FC_MUL_MM + 7): exact d*sc as every pick kernel (the mul_mm bodies, the
     // ext readers, the width-3..5 kernels), or upstream's half d/16 quotient for the high-nibble tiles when the
     // constant is left unset - which is what the tile did until 2026-09-16 (perf/w6-verify-cliff.md: the
@@ -762,7 +762,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny(gg
     // GGML_MM_SKINNY_IQ4LUT=1|2: the stored iq4_xs tile's table in threadgroup memory | as arithmetic (FC_MUL_MM + 9,
     // perf/w8-decomp-sep18.md lever 2); the constant is set only for the IQ4_XS_SOA pipeline
     static const int env_iq4lut = getenv("GGML_MM_SKINNY_IQ4LUT") ? atoi(getenv("GGML_MM_SKINNY_IQ4LUT")) : 0;
-    const int iq4lut = (soa && op->src[0]->type == GGML_TYPE_IQ4_XS_SOA) ? env_iq4lut : 0;
+    const int iq4lut = (soa && op->src[0]->type == GGML_TYPE_IQ4_XS_SOA && !n16) ? env_iq4lut : 0;   // the 16-column tile stages no table
     // GGML_MM_SKINNY_Q5K=1: the stored q5_K tile's folded high-bit plane (FC_MUL_MM + 10, lever 3 of the same note)
     static const int env_q5k = getenv("GGML_MM_SKINNY_Q5K") ? atoi(getenv("GGML_MM_SKINNY_Q5K")) : 0;
     const int q5k = (soa && op->src[0]->type == GGML_TYPE_Q5_K_SOA) ? env_q5k : 0;
@@ -778,7 +778,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny(gg
     // (FC_MUL_MM + 12, perf/w8-decomp-sep18.md the q6_K head item); the constant is set for q6_K pipelines only
     static const int env_q6k = getenv("GGML_MM_SKINNY_Q6K") ? atoi(getenv("GGML_MM_SKINNY_Q6K")) : 0;
     const int q6k = (ggml_metal_soa_base_type(op->src[0]->type) == GGML_TYPE_Q6_K) ? env_q6k : 0;
-    snprintf(base, 256, "kernel_mul_mm_skinny_%s%s_%s%s", ggml_type_name(ggml_metal_soa_base_type(op->src[0]->type)), di ? "_di" : "", ggml_type_name(op->src[1]->type), fp ? "_fp" : "");
+    // n16: the 16-column tile for 9..16 columns (GGML_MM_SKINNY_GEN_N16, perf/ud-skinny-n16.md); half form only, no split-K
+    GGML_ASSERT(!n16 || (!di && ks <= 1));
+    snprintf(base, 256, "kernel_mul_mm_skinny_%s%s%s_%s%s", n16 ? "n16_" : "", ggml_type_name(ggml_metal_soa_base_type(op->src[0]->type)), di ? "_di" : "", ggml_type_name(op->src[1]->type), fp ? "_fp" : "");
     // GGML_MM_SKINNY_PROBE=2 on the generic tile: cached weights (every slice re-reads blocks 0/1; perf/kernel-perf-model.md
     // 2026-10-30, garbage output). PROBE=1 is q4_0-SoA-only; the constant is always set (the kernel reads it).
     static const int env_gen_probe = getenv("GGML_MM_SKINNY_PROBE") ? atoi(getenv("GGML_MM_SKINNY_PROBE")) : 0;
@@ -826,9 +828,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_skinny(gg
     }
 
     res.nr0  = 32;
-    res.nr1  = 8;
+    res.nr1  = n16 ? 16 : 8;
     res.nsg  = 2;
-    res.smem = (fp ? 8192 + 2048 : 4096 + 1024) + (iq4lut == 4 ? 2048 : 64);   // + the staged iq4_nl table (GGML_MM_SKINNY_IQ4LUT=1|4)
+    res.smem = n16 ? 4096 + 2048 :
+               (fp ? 8192 + 2048 : 4096 + 1024) + (iq4lut == 4 ? 2048 : 64);   // + the staged iq4_nl table (GGML_MM_SKINNY_IQ4LUT=1|4)
 
     return res;
 }

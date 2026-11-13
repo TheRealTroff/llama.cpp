@@ -48,7 +48,10 @@ FAMILIES = [
                             # always set by the runtime, named only when true/relevant: soa (+6, bool) and ne13 (+3 = 1 on every
                             # 2-D projection). Undefined offline they left q4_0's code unchanged but q8_0's skinny tile came out
                             # at half the hardware's 443 instructions (2026-10-25, the 5120x48 GDN projection row).
-                            {'soa': 0, 'ne13': 1}),
+                            # hb (+15, GGML_MM_SKINNY_HALFB): set on every generic skinny pipeline, named only when true. Unset offline the
+                            # 8-column tile still matched; the 16-column tile (kernel_mul_mm_skinny_n16_*) came out a different binary
+                            # ("profile does not match this binary at 315 offsets", 2026-11-12, all ten n16 rows of the first census).
+                            {'soa': 0, 'ne13': 1, 'hb': 0}),
     ('kernel_mul_mv', 600, {'nsg': ('s', 0), 'nxpsg': ('s', 1), 'ne12': ('s', 2), 'r2': ('s', 3), 'r3': ('s', 4), 'nr0': ('s', 5), 'exact': ('b', 707)}),
     ('kernel_gated_delta_net', 1600, {'ne20': ('s', 0), 'ne30': ('s', 1), 'K': ('s', 2), 'wb': ('b', 3), 'xk': ('b', 4), 'gate': ('b', 5)}),   # gate +5 (2026-10-24)
     ('kernel_bin', 1300, {'op': ('s', 0), 'nf': ('s', 1), 'rb': ('b', 2), 'cb': ('b', 3)}),

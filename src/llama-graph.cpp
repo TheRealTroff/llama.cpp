@@ -768,6 +768,22 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
         mctx->get_swa()->set_input_kq_mask(self_kq_mask_swa, ubatch, cparams.causal_attn);
     }
 
+    if (self_kv_len && self_kv_len->buffer) {
+        mctx->get_base()->set_input_kv_len(self_kv_len, ubatch);
+    }
+
+    if (self_kv_off && self_kv_off->buffer) {
+        mctx->get_base()->set_input_kv_off(self_kv_off, ubatch);
+    }
+
+    if (self_kv_len_swa && self_kv_len_swa->buffer) {
+        mctx->get_swa()->set_input_kv_len(self_kv_len_swa, ubatch);
+    }
+
+    if (self_kv_off_swa && self_kv_off_swa->buffer) {
+        mctx->get_swa()->set_input_kv_off(self_kv_off_swa, ubatch);
+    }
+
     if (self_k_rot && self_k_rot->buffer) {
         mctx->get_base()->set_input_k_rot(self_k_rot);
     }
@@ -810,6 +826,12 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 
     if (self_kq_mask_swa && self_kq_mask_swa->buffer) {
         res &= can_reuse_kq_mask(self_kq_mask_swa, mctx->get_swa(), params.ubatch, params.cparams);
+    }
+
+    for (const ggml_tensor * t : { self_kv_len, self_kv_off, self_kv_len_swa, self_kv_off_swa }) {
+        if (t) {
+            res &= t->ne[0] == (params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq);
+        }
     }
 
     return res;
@@ -2666,6 +2688,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     // per-slot context sizes: a non-uniform cache view has no stream stride, only flash attention can read it
     GGML_ASSERT(kv_off == nullptr || (cparams.flash_attn && kq_b == nullptr));
+    // such a view (llama_kv_cache::get_k: stream stride 0) read without the offsets is stream 0's cells for every
+    // stream - the DSpine drafter in a mixed-size layout until 2026-11-13 (the iSWA input had no kv_off)
+    GGML_ASSERT((k->nb[3] != 0 || kv_off != nullptr) && "a per-slot-sizes cache view needs the kv_off input");
 
     // split the batch into streams if needed
     const auto n_stream = k->ne[3];
@@ -3271,7 +3296,9 @@ ggml_tensor * llm_graph_context::build_attn(
         cb(q, "q_turbo_wht", il);
     }
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il,
+            is_swa ? inp->self_kv_len_swa : inp->self_kv_len,
+            is_swa ? inp->self_kv_off_swa : inp->self_kv_off);
     cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -3508,6 +3535,25 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
 
     inp->self_k_rot_swa = mctx_cur->get_swa()->build_input_k_rot(ctx0);
     inp->self_v_rot_swa = mctx_cur->get_swa()->build_input_v_rot(ctx0);
+
+    // per-slot context sizes: a non-uniform half has no stream stride, its K/V views start at the buffer base
+    // (llama_kv_cache::get_k) and the attention op needs each stream's extent and first cell
+    const auto build_len_off = [&](const llama_kv_cache_context * half, ggml_tensor *& len, ggml_tensor *& off, const char * suffix) {
+        if (half->is_uniform()) {
+            return;
+        }
+        const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+
+        len = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_stream);
+        ggml_set_input(len);
+        ggml_format_name(len, "attn_inp_kv_len%s", suffix);
+
+        off = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_stream);
+        ggml_set_input(off);
+        ggml_format_name(off, "attn_inp_kv_off%s", suffix);
+    };
+    build_len_off(mctx_cur->get_base(), inp->self_kv_len,     inp->self_kv_off,     "");
+    build_len_off(mctx_cur->get_swa(),  inp->self_kv_len_swa, inp->self_kv_off_swa, "_swa");
 
     return (llm_graph_input_attn_kv_iswa *) res->add_input(std::move(inp));
 }

@@ -62,6 +62,9 @@ struct llama_ubatch {
         std::vector<int8_t>         output;
 
         std::vector<llama_seq_id> seq_id_data;
+
+        // index of each ubatch token in the batch it was split from (empty = not recorded)
+        std::vector<int32_t> batch_idx;
     };
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
