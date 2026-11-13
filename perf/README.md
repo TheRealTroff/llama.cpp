@@ -71,7 +71,18 @@ PASS on both lines. Both against the references re-recorded this evening (below)
   With the split off the DSpine manifest alone moves q4 mixed/txt-prose and three ud one-slot vision rows (one run).
 - `run-vision-multislot.sh` now arms the sync guard and fails on a missing row (it printed PASS over a hung server).
 
-**2026-11-13: TWO DRAFTER-SIDE DEFECTS IN PROD, fixed on `exp/ud-skinny-n16`, NOT YET ON PROD (`perf/ud-skinny-n16.md`).** Texts are
+**2026-11-13 morning (owner: "Then I'm very happy to merge all of it"): `exp/ud-skinny-n16` MERGED (prod `e593992f7`) and PICKED on
+ud - NOT MINTED (`perf/ud-skinny-n16.md`, section "Merged").** Both lines: the two drafter-side fixes of the entry below and the
+multi-slot gate's 25% acceptance floor. ud manifest, four entries flipped to `pick`: the 16-column matmul tile
+(`GGML_MM_SKINNY_GEN_N16=1`, `GGML_MM_SKINNY_N16=1`, bitwise identical) and the wide slot budget from three generating slots
+(`LLAMA_SPEC_SLOT_BUDGET_WIDE=16`, `LLAMA_SPEC_SLOT_BUDGET_WIDE_FROM=3`: +12..+20% aggregate at 3-5 slots, the worst-predicted
+stream ~10% slower). Post-merge gates on prod's rebuilt binary: multi-slot short + long in both layouts on both lines PASS on every
+reference (ud mixed phase: executors 12.65 / 9.81 / 10.40 t/s at 64/101, 53/136, 24/54 against 7.5 t/s at 4 of 201 in the Nov 12
+mint; coordinator 13.79 against 12.23); pinned one-slot texts = the records (ud `ce826d8a3cbd` at depth 3 and 15, the width-16 round
+215 ms; q4 `86213d038a29`). No mint arms were run; the wide budget under f16 KV is on and not priced. **Every multi-slot and
+coordinator + executors t/s record before this entry was taken with the defects in.**
+
+**2026-11-13: TWO DRAFTER-SIDE DEFECTS IN PROD, fixed on `exp/ud-skinny-n16`, ~~NOT YET ON PROD~~ merged the same morning (entry above) (`perf/ud-skinny-n16.md`).** Texts are
 right in both; only acceptance and speed are hit, which is why every sha gate passed.
 (1) **~~Mixed-size `--ctx-seq-sizes` layouts~~ `--ctx-seq-sizes` layouts with a slot under 8704 cells beside a larger one (8192 executors
 beside a coordinator; 12288 executors are NOT hit), DSpine drafter (since the Nov 12 adoption, both lines):** every slot but slot 0
@@ -85,15 +96,15 @@ under 25% acceptance. One slot and equal-size slots are not affected.
 batch (prompts prefilled together, mixed draft blocks) handed every sequence after the first another token's target features or
 lattice row. Fix `8db2c246b`: two slots under the pick draft 716 tokens instead of 870 for the same 358 accepted.
 
-**2026-11-12 night (owner: "I believe we have some work to do at width 9-16 on the UD line"): the ud 16-column matmul tile - BUILT, NOT
-PICKED (`perf/ud-skinny-n16.md`, branch `exp/ud-skinny-n16`).** At 9..16 columns every stored ud format ran the 64x32 prefill tile (MMA
+**2026-11-12 night (owner: "I believe we have some work to do at width 9-16 on the UD line"): the ud 16-column matmul tile - BUILT, ~~NOT
+PICKED~~ PICKED 2026-11-13 (`perf/ud-skinny-n16.md`, branch `exp/ud-skinny-n16`).** At 9..16 columns every stored ud format ran the 64x32 prefill tile (MMA
 work for 32 columns, behind a cast and a concurrency reset per op). `GGML_MM_SKINNY_GEN_N16=1` routes them to a 16-column form of the
 generic skinny tile: bitwise identical to that route (1852/1852 seeded dumps; flag off = prod, 1676/1676), per call 0.62-0.70, the
 pinned width-16 round at 8K **348.6 -> 216 ms (-38%)**, width 12 344 -> 205, width 9 340 -> 200, the record text `ce826d8a3cbd` on
 every arm; three slots at 12 and 15 verify columns give the same text per slot. Two `proposed` ud manifest entries (that flag and
 `GGML_MM_SKINNY_N16=1` for the drafter's rows, also bitwise identical under the ud env). With today's pick only prefill tails of 9..16
 tokens reach it; what it opens (the slot budget of 8, a deep controller tier on ud) is listed in the note, not built.
-**2026-11-13 (owner: "let's do 2"): the slot budget re-priced on ud with that tile - MEASURED, NOT PICKED (same note, same branch).** A
+**2026-11-13 (owner: "let's do 2"): the slot budget re-priced on ud with that tile - MEASURED, ~~NOT PICKED~~ PICKED 2026-11-13 (same note, same branch).** A
 wider multi-slot verify pays from three generating slots on and loses at two. Aggregate t/s while every stream generates: 3 slots
 38.3 -> 43.0, 4 slots 50.0 -> 57.9, 5 slots 50.7 -> 59.1, 6-8 slots +5..+13%; two slots at budget 16 lose 13%. The stream the drafter
 predicts worst runs ~10% slower, and an equal-length batch finishes no sooner. Built: `LLAMA_SPEC_SLOT_BUDGET_WIDE_FROM` (default 4)
@@ -997,7 +1008,7 @@ What each flag buys, and where it came from:
 | flag | default | effect | writeup |
 |---|---|---|---|
 | `GGML_MV_NC=2` | 0 | mul_mv column loop, ne11=2 | results.md, mv-nc-cliff-probe.md |
-| `GGML_MM_SKINNY_N16=1` | 0 | fused 16-column SoA skinny tile for 9-16 verify columns: 159-164 ms/pass vs 180 (two 8-col tiles) vs 290 (generic). Pays only at 4+ slots: 8 slots 48.5 -> 54.8 (depth 1), 4 slots 43.4 -> 44.6 (depth 3), loses at 2-3. Use with `LLAMA_SPEC_SLOT_BUDGET_WIDE=16`. Branch `skinny-n16` | parallel-streams.md |
+| `GGML_MM_SKINNY_N16=1` | 0 | fused 16-column SoA skinny tile for 9-16 verify columns: 159-164 ms/pass vs 180 (two 8-col tiles) vs 290 (generic). Pays only at 4+ slots: 8 slots 48.5 -> 54.8 (depth 1), 4 slots 43.4 -> 44.6 (depth 3), loses at 2-3. Use with `LLAMA_SPEC_SLOT_BUDGET_WIDE=16`. Branch `skinny-n16`. **2026-11-13: in the ud pick with `GGML_MM_SKINNY_GEN_N16=1` (the stored ud formats' 16-column tile, bitwise identical on ud) and the wide budget from 3 slots (`LLAMA_SPEC_SLOT_BUDGET_WIDE=16`, `LLAMA_SPEC_SLOT_BUDGET_WIDE_FROM=3`; the server default for `_FROM` is 4): ud 3 slots 38.3 -> 43.0, 4 slots 50.0 -> 57.9 aggregate while every stream generates. Not in the q4 pick** | parallel-streams.md, ud-skinny-n16.md |
 | (default-on) GDN decode kernels | - | 2026-09-04, branch `gdn-decode-kernels`: `SSM_CONV` rows kernel at decode widths (was 20480 x S two-thread threadgroups), float4 `GET_ROWS` for the recurrent states, flat gather copy. Sha-identical; f16 pick 27.1/27.3 at 300, 29.8 at 600 (+2%), Turbo4 8 slots 56.2 -> 59.6. Round overhead is GPU-side GDN state traffic, not the server (2-4 ms/round): parallel-streams.md | parallel-streams.md |
 | (default-on) in-place recurrent states | - | 2026-09-04, branch `gdn-decode-kernels`: recurrent states are viewed in the cache when the source rows are consecutive (always for one slot) and the delta-net writes the cache rows directly; `LLAMA_RS_VIEW=0` disables. Sha-identical on every pick arm; no-spec anchor 13.17 -> 13.99, Turbo4 8 slots no-spec 48.4 -> 60.3, 4 slots 43.4 -> 47.5. Found and fixed on prod: the stored-SoA fold reserved no f16 scratch for 3-5 folded columns (`7415209e2`). parallel-streams.md | parallel-streams.md |
 | `LLAMA_SPEC_EV_TRACE=<file>` / `LLAMA_SPEC_EV_REPLAY=<file>` | unset | pick-trace record / replay for the adaptive-depth controller (2026-09-18, owner: "make determinism an option"): the controller's verify width depends on wall time through its cost EMA, so a marginal round can verify a different width run to run and fork a near tie under a different kernel family (`spec-verify-narrow.md` section 11: 2 forks in 49 runs, EV within 0.7%). TRACE writes one line per round `<request> <slot> <drafted b> <verified k>`; REPLAY makes `block()` return b and `pick()` return k in order - the same kernels on the same tokens across two builds - while the cost and calibration tables keep learning without deciding. Past the trace, or if the drafted count differs from the recorded b (the texts diverged), the live rule takes over and the `spec-ev:` summary counts `replay [n picks, n desync, n past trace]`. A single-slot trace replays on whichever slot the server picks. **Gate tools only, never in a pick**; harness `run-specev-replay-gate.sh` (A= record tree, B= replay tree, N replays); reactive cost stays the shipped behaviour (owner: it is what tracks context length, where width 8's cost grows faster than width 3's) | spec-verify-narrow.md |

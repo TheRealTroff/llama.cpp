@@ -1,8 +1,10 @@
 # The ud line at verify widths 9-16: a 16-column generic skinny tile (2026-11-12 night, owner: "I believe we have some work to do at width 9-16 on the UD line")
 
-Status, 2026-11-13: **two speculation-side defects found on the way are fixed on this branch and are still in prod - the DSpine drafter reads slot 0's cache in ~~every mixed-size `--ctx-seq-sizes` layout~~ a `--ctx-seq-sizes` layout with a slot under 8704 cells beside a larger one (the pick's 8192 executors beside a coordinator) since the Nov 12 adoption (executors at 3% acceptance, `bec50c7a6`; the scope and the reason DFlash2 escaped are corrected in "Cause"), and per-token feature rows were stored in ubatch order (`8db2c246b`). Sections "The mixed coordinator arm, and the second defect" and "The defect behind the -14%". The owner picks them onto prod.**
+Status, 2026-11-13 morning (supersedes the two status lines below): **MERGED to prod `e593992f7` and PICKED on ud (owner: "Then I'm very happy to merge all of it") - both defect fixes (both lines), the tile (`GGML_MM_SKINNY_GEN_N16=1`, `GGML_MM_SKINNY_N16=1`) and the wide slot budget (`LLAMA_SPEC_SLOT_BUDGET_WIDE=16`, `LLAMA_SPEC_SLOT_BUDGET_WIDE_FROM=3`). NOT MINTED. Post-merge gates on prod's rebuilt binary under the new pick: section "Merged" at the end.**
 
-Status: **BUILT, bitwise identical to the route it replaces, NOT in the pick.** `GGML_MM_SKINNY_GEN_N16=1` (default off) is a `proposed` entry of the ud manifest, class BI; branch `exp/ud-skinny-n16` off prod `84c505159`, worktree `~/play/llama.cpp-udn16` with its own build. The pinned width-16 round on ud goes **348.6 -> 216 ms (-38%)** at 8K with the record text. Merge and pick are the owner's.
+~~Status, 2026-11-13: **two speculation-side defects found on the way are fixed on this branch and are still in prod - the DSpine drafter reads slot 0's cache in ~~every mixed-size `--ctx-seq-sizes` layout~~ a `--ctx-seq-sizes` layout with a slot under 8704 cells beside a larger one (the pick's 8192 executors beside a coordinator) since the Nov 12 adoption (executors at 3% acceptance, `bec50c7a6`; the scope and the reason DFlash2 escaped are corrected in "Cause"), and per-token feature rows were stored in ubatch order (`8db2c246b`). Sections "The mixed coordinator arm, and the second defect" and "The defect behind the -14%". The owner picks them onto prod.**~~
+
+Status (2026-11-12 night; superseded by the first line): **BUILT, bitwise identical to the route it replaces, ~~NOT in the pick~~.** `GGML_MM_SKINNY_GEN_N16=1` (default off) is a `proposed` entry of the ud manifest, class BI; branch `exp/ud-skinny-n16` off prod `84c505159`, worktree `~/play/llama.cpp-udn16` with its own build. The pinned width-16 round on ud goes **348.6 -> 216 ms (-38%)** at 8K with the record text. Merge and pick are the owner's.
 
 ## What was wrong
 
@@ -207,3 +209,22 @@ In the mix the wide budget gives the three executors +12% and costs the coordina
 ## Harness (`perf/udn16-harness/`, all take `B=<tree>`; results `kvquant-experiments/results/udn16-nov13/` and `results/udn16-nov13-*`)
 
 `ident.sh` (seeded dumps, flag off vs on; 13 min per arm - run it detached), `percall.sh`, `ingraph.sh`, `multislot.sh`, `census.sh`, `batch2.sh` (widths 9 and 12 + the prod multiset compare). `slotbudget.sh` (arms `N:b8`, `N:b16`, `N:b12`, `N:b8w16`, `N:b8w16f3`, with `:dD` for a pinned depth; logs `udn16-nov13/slotbudget-*.log`, tags `udn16-sb*`). `execacc.sh` (executor acceptance by layout: the collapse ladder), `mixcoord.sh` (the coordinator + executors arm; `ARMS="name:binary-tree:b8|wide"`).
+
+## Merged (2026-11-13 morning, owner: "Then I'm very happy to merge all of it")
+
+Prod `e593992f7` (merge of `exp/ud-skinny-n16` at `68394568e`; the merged tree is the branch's tree). The four ud manifest entries are `pick` since the commit after it: `GGML_MM_SKINNY_GEN_N16=1`, `GGML_MM_SKINNY_N16=1` (BI), `LLAMA_SPEC_SLOT_BUDGET_WIDE=16`, `LLAMA_SPEC_SLOT_BUDGET_WIDE_FROM=3` (SPEC). q4's manifest is unchanged; both lines get the two defect fixes and the gate's acceptance floor. **Not minted.** Back to the old budget for an A/B: `LLAMA_SPEC_SLOT_BUDGET_WIDE=8` after the pick env.
+
+**Post-merge gates, prod's rebuilt binary (11-13 08:18), the manifest as it stands** (`udn16-nov13/postmerge-gates.log`, `postmerge-single.log`; TAGs `postmerge-nov13-*`):
+
+- `run-multislot-gate.sh LONG=1`, both layouts (`ARM=classes`, `ARM=split`), both lines: four PASS, every sha on its reference, no arm near the acceptance floor.
+
+| long arm, mixed phase (32K coordinator + 3 executors, classes layout) | Nov 12 mint (ud) | now (ud) | now (q4) |
+|---|---|---|---|
+| executors accepted / drafted | 4 of 201 on the row quoted above | 64/101, 53/136, 24/54 | 45/54, 39/69, 22/29 |
+| executors t/s | 7.5 | 12.65, 9.81, 10.40 | 14.52, 12.50, 13.38 |
+| coordinator t/s | 12.23 | 13.79 | 17.50 |
+
+- Pinned width, one slot, benchprompt 8K, Turbo4 (`run-w8-decomp.sh STEPS=anchor`, no extra env): ud depth 15 `ce826d8a3cbd` at **215.1 ms per round** (the tile through the manifest, not through `EXTRA_ENV`), ud depth 3 `ce826d8a3cbd` at 96.7 ms, q4 depth 3 `86213d038a29` at 86.8 ms - the records.
+
+**Not gated here:** no mint (no controller arms, no thinking-on arms, no vision arms, no slot-save or prefix-save gates), and the wide budget is priced on the Turbo4 cache only - under f16 KV it is on as well (the manifest has no per-cache switch for it) and its round cost there is not measured.
+
