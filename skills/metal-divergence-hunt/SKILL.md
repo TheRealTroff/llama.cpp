@@ -266,3 +266,31 @@ multi-slot mixed phase, the controller arms). Before adopting a drafter: grep fo
 `run-slot-save-gate.sh` (fresh / reuse / restore, and a restore of a save made by the OTHER drafter),
 `run-prefix-auto-gate.sh`, and `run-multislot-gate.sh LONG=1` on both lines; isolate any moved text with the old
 drafter on the SAME build before calling it the drafter's.
+
+## The text is right and the drafts are not: an acceptance collapse (2026-11-13, `perf/ud-skinny-n16.md`)
+
+A drafter defect never moves a sha, so no text gate sees it. Two were in prod on 2026-11-13: per-token feature rows stored in
+ubatch order (wrong rows for every sequence after the first when lengths differ) and the DSpine drafter reading slot 0's cells
+in every mixed-size `--ctx-seq-sizes` layout (4 of 201 drafts accepted; the mint's gate printed PASS). What worked, in order:
+
+1. **Read the accepted / drafted pair per slot, not the aggregate** (`draft_n_accepted / draft_n` in every result JSON, `draft
+   acceptance` in the server log). A slot at 3% beside a slot at 80% names the axis; "the first slot is fine, the others are
+   not" is a row-order or offset signature. `run-multislot-gate.sh` fails an arm under 25% since that day.
+2. **Short executor-only arms** (`perf/udn16-harness/execacc.sh`: three executors, 200 tokens, 3.5 minutes): walk the layout
+   (split / classes / equal classes), then the drafter (window, evict-first, the previous drafter file, the cache type), then
+   one sequence alone. Identical counts across two arms that should differ (cache type f16 vs q8_0) mean the drafter is not
+   reading what the arm changed.
+3. **A probe that removes the suspect structure** before reading its code: clearing the drafter's size list restored
+   acceptance in one run and put the defect in the drafter's packed cache.
+4. **`DFLASH_TRACE=1`**: feature hashes in, lattice hash and draft ids out, per round. Equal inputs and a different first draft
+   = the drafter's own graph. **`LLAMA_TRACE_DUMP`** on that one graph then names the node - but align the two dumps BY NODE
+   NAME: two cache layouts build different node counts and `trace-nodediff.py` (positional) reports every node after the first
+   extra input as different.
+5. **`GGML_FA_DEBUG=1`** prints one `fa-route:` line per distinct pipeline even at `-lv 3`: a pipeline name without
+   `_kvl=1_kvo=1` on a mixed-size cache is the whole finding.
+6. When acceptance is lost on some slots only with every single op verified, suspect what differs between slots in ONE call:
+   token counts (the cache's `split_equal` makes several ubatches, and anything indexed by batch position is then in another
+   order) and draft block sizes (`LLAMA_SPEC_EV_BMIN=<cap>` makes every slot draft the same block: the discriminator).
+7. A workaround that restores the number is not the cause. The first report of the -14% stopped at "a cap the controller can
+   verify reads +12%"; the cause was a defect that also cost the pick's own two-slot arm 6%.
+
