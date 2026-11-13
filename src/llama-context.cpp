@@ -2150,6 +2150,8 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+static void get_token_rows_batch_order(ggml_backend_t backend, ggml_tensor * t, float * dst, size_t dst_size, size_t row_floats, size_t token_offset, const llama_ubatch & ubatch);
+
 int llama_context::decode(const llama_batch & batch_inp) {
     // MTP hook batches carry both token (next-token id) and embd (h_nextn row),
     // so accept either present rather than requiring exactly one.
@@ -2477,7 +2479,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
             }
         }
 
-        extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+        extract_layer_inputs(res, n_tokens_prev, ubatch);
 
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
@@ -2494,7 +2496,12 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                if (masked) {
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                } else {
+                    // one row per token: the reader indexes them by batch position
+                    get_token_rows_batch_order(backend_h, t_h_nextn, embd_nextn.data, embd_nextn.size, n_embd, n_tokens_prev, ubatch);
+                }
             }
         }
 
@@ -2749,7 +2756,31 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     return n_outputs_max;
 }
 
-void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+// Copy one row per ubatch token to the row of that token's position in the batch. A ubatch from split_equal is
+// ordered by sequence; with sequences of different lengths in a batch that is not batch order, and rows stored in
+// ubatch order are read as another token's (the drafter's lattice, the target features a drafter is fed).
+static void get_token_rows_batch_order(ggml_backend_t backend, ggml_tensor * t, float * dst, size_t dst_size, size_t row_floats, size_t token_offset, const llama_ubatch & ubatch) {
+    const size_t n_tokens = ubatch.n_tokens;
+    const size_t row_bytes = row_floats * sizeof(float);
+    const int32_t * idx = (ubatch.data && ubatch.data->batch_idx.size() == n_tokens) ? ubatch.data->batch_idx.data() : nullptr;
+    if (!idx) {
+        GGML_ASSERT((token_offset + n_tokens) * row_floats <= dst_size);
+        ggml_backend_tensor_get_async(backend, t, dst + token_offset * row_floats, 0, n_tokens * row_bytes);
+        return;
+    }
+    for (size_t u0 = 0; u0 < n_tokens;) {
+        size_t u1 = u0 + 1;
+        while (u1 < n_tokens && idx[u1] == idx[u1 - 1] + 1) {
+            ++u1;
+        }
+        GGML_ASSERT(idx[u0] >= 0 && ((size_t) idx[u0] + (u1 - u0)) * row_floats <= dst_size);
+        ggml_backend_tensor_get_async(backend, t, dst + (size_t) idx[u0] * row_floats, u0 * row_bytes, (u1 - u0) * row_bytes);
+        u0 = u1;
+    }
+}
+
+void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, const llama_ubatch & ubatch) {
+    const size_t n_tokens = ubatch.n_tokens;
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {
             continue;
@@ -2768,12 +2799,10 @@ void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         GGML_ASSERT(nfloats % n_tokens == 0);
 
         const size_t row_floats = nfloats / n_tokens;
-        const size_t dst_offset = token_offset * row_floats;
-        GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
 
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
         GGML_ASSERT(backend != nullptr);
-        ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
+        get_token_rows_batch_order(backend, t, embd_layer_inp[il].data, embd_layer_inp[il].size, row_floats, token_offset, ubatch);
     }
 }
 

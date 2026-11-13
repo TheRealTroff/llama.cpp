@@ -767,6 +767,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->output    .resize(n_tokens);
 
     udata->seq_id_data.reserve(n_tokens);
+    udata->batch_idx.assign(idxs.begin(), idxs.end());
 
     seq_set_t seq_set_unq;
 
