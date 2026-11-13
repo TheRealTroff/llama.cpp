@@ -71,6 +71,17 @@ PASS on both lines. Both against the references re-recorded this evening (below)
   With the split off the DSpine manifest alone moves q4 mixed/txt-prose and three ud one-slot vision rows (one run).
 - `run-vision-multislot.sh` now arms the sync guard and fails on a missing row (it printed PASS over a hung server).
 
+**2026-11-13: TWO DRAFTER-SIDE DEFECTS IN PROD, fixed on `exp/ud-skinny-n16`, NOT YET ON PROD (`perf/ud-skinny-n16.md`).** Texts are
+right in both; only acceptance and speed are hit, which is why every sha gate passed.
+(1) **Mixed-size `--ctx-seq-sizes` layouts with the DSpine drafter (since the Nov 12 adoption, both lines):** every slot but slot 0
+drafts from an empty cache - the drafter's sliding-window attention path did not pass the packed cache's per-stream offset. ud,
+102400 + 3 x 8192: executors 9/189, 10/188, 4/201 accepted at 7.4 t/s (four equal slots: 92/113 at 12.7). The Nov 12 mint's long
+multi-slot arm shows it (7.5 t/s, 4 of 201) and printed PASS. Fix `bec50c7a6`; `run-multislot-gate.sh` on the branch fails an arm
+under 25% acceptance. One slot and equal-size slots are not affected.
+(2) **Per-token feature rows in ubatch order (older; any drafter):** with per-slot caches, sequences of different lengths in one
+batch (prompts prefilled together, mixed draft blocks) handed every sequence after the first another token's target features or
+lattice row. Fix `8db2c246b`: two slots under the pick draft 716 tokens instead of 870 for the same 358 accepted.
+
 **2026-11-12 night (owner: "I believe we have some work to do at width 9-16 on the UD line"): the ud 16-column matmul tile - BUILT, NOT
 PICKED (`perf/ud-skinny-n16.md`, branch `exp/ud-skinny-n16`).** At 9..16 columns every stored ud format ran the 64x32 prefill tile (MMA
 work for 32 columns, behind a cast and a concurrency reset per op). `GGML_MM_SKINNY_GEN_N16=1` routes them to a 16-column form of the

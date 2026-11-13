@@ -16,6 +16,7 @@ for arm in ${ARMS:?set ARMS}; do
   case $b in b8) x="" ;; b8t) x="$TILE" ;; b8w16) x="LLAMA_SPEC_SLOT_BUDGET_WIDE=16 $TILE" ;;   # 16 from 4 generating slots on, 8 below
              b8w16f3) x="LLAMA_SPEC_SLOT_BUDGET_WIDE=16 LLAMA_SPEC_SLOT_BUDGET_WIDE_FROM=3 $TILE" ;;   # 16 from 3 generating slots on
              b*) x="LLAMA_SPEC_SLOT_BUDGET=${b#b} LLAMA_SPEC_SLOT_BUDGET_WIDE=${b#b} $TILE" ;; esac
+  x="$x ${XENV:-}"   # XENV="FLAG=V ..." rides on every arm (give such a run its own PFX)
   tag=$PFX-n$n-$b${d:+-$d}-r$REP
   if [ -n "${d:-}" ]; then depth=${d#d}; ev=0; else depth=""; ev=1; fi
   LINE=$LINE PORT=8099 TAG=$tag KV=turbo4 ARMS=split PHASES=execs EXEC_ROUNDS=1 NPRED_EXEC=$NPRED CTX_COORD=8192 CTX_EXEC=8192 SYNC_TIMEOUT=15 \

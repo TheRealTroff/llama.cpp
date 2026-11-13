@@ -1,5 +1,7 @@
 # The ud line at verify widths 9-16: a 16-column generic skinny tile (2026-11-12 night, owner: "I believe we have some work to do at width 9-16 on the UD line")
 
+Status, 2026-11-13: **two speculation-side defects found on the way are fixed on this branch and are still in prod - the DSpine drafter reads slot 0's cache in every mixed-size `--ctx-seq-sizes` layout since the Nov 12 adoption (executors at 3% acceptance, `bec50c7a6`), and per-token feature rows were stored in ubatch order (`8db2c246b`). Sections "The mixed coordinator arm, and the second defect" and "The defect behind the -14%". The owner picks them onto prod.**
+
 Status: **BUILT, bitwise identical to the route it replaces, NOT in the pick.** `GGML_MM_SKINNY_GEN_N16=1` (default off) is a `proposed` entry of the ud manifest, class BI; branch `exp/ud-skinny-n16` off prod `84c505159`, worktree `~/play/llama.cpp-udn16` with its own build. The pinned width-16 round on ud goes **348.6 -> 216 ms (-38%)** at 8K with the record text. Merge and pick are the owner's.
 
 ## What was wrong
@@ -128,7 +130,64 @@ Every slot pays the wider round and a stream that accepts little gets nothing ba
 
 **Two server changes (this branch, `tools/server/server-context.cpp`):**
 - `LLAMA_SPEC_SLOT_BUDGET_WIDE_FROM` (default 4, today's hard-coded value): the generating-slot count from which `LLAMA_SPEC_SLOT_BUDGET_WIDE` applies.
-- **The controller snaps a budget cap down to a depth it can verify** (`spec_ev_t::snap`, `LLAMA_SPEC_EV_SNAP=0` turns it off). Found by the first run: budget 16 at three slots caps the block at 4, the controller's widths are {3,7}, so every round drafted 4 and verified 3 - and read **33.1 t/s, -14% against the pick**, where a cap of 3 reads 43.0. The wasted draft token is 6.5 ms of a 200 ms round; the rest of the loss is fewer tokens committed per round (math 2.2 a round against 3.4 at the same verify depth, same text) and is NOT explained. With the snap the same budget reads 43.0. Under the pick's budget 8 no cap falls between two widths, so the snap changes nothing there: two slots reproduce to the token (35.50 t/s, 356 of 870 accepted, both texts) and the multi-slot gate passes on the rebuilt server (`udn16-nov13-msgate`).
+- **The controller snaps a budget cap down to a depth it can verify** (`spec_ev_t::snap`, `LLAMA_SPEC_EV_SNAP=0` turns it off). Found by the first run: budget 16 at three slots caps the block at 4, the controller's widths are {3,7}, so every round drafted 4 and verified 3 - and read **33.1 t/s, -14% against the pick**, where a cap of 3 reads 43.0. The wasted draft token is 6.5 ms of a 200 ms round; the rest of the loss is fewer tokens committed per round (math 2.2 a round against 3.4 at the same verify depth, same text) ~~and is NOT explained~~ and was a defect of its own, found when the owner asked whether I had looked ("But you did investigate?" - I had read the controller and stopped at the workaround): section "The defect behind the -14%" below. With the snap the same budget reads 43.0. Under the pick's budget 8 no cap falls between two widths, so the snap changes nothing there: two slots reproduce to the token (35.50 t/s, 356 of 870 accepted, both texts) and the multi-slot gate passes on the rebuilt server (`udn16-nov13-msgate`).
+
+### The defect behind the -14%: per-token rows stored in ubatch order (fixed on this branch, `8db2c246b`; prod has it)
+
+**What it is.** With per-slot caches (`-np N` without `--kv-unified`, `--ctx-seq-sizes`) the cache splits every batch with `split_equal`: a ubatch is ordered by sequence, and sequences of different lengths in one batch give several ubatches (the common length first, the rest after). `llama_context::decode` appended two per-token outputs in that order - the layer-input features (`llama_get_embeddings_layer_inp`, the target features a DFlash-type drafter is fed) and the unmasked nextn rows (the drafter's lattice) - and `common/speculative.cpp` reads both by batch position. So whenever the lengths differ, every sequence after the first reads another token's row. Logits were never affected (they have their own output map); it is speculation-side only: acceptance, never text.
+
+**When the lengths differ:** prompts of different lengths prefilled in one batch (two requests starting together), a prefill chunk of a lower slot beside decoding slots, slots verifying different widths, slots drafting different block sizes. One slot never; equal lengths never.
+
+**How it was found.** The cap-4 arm lost acceptance on the second and third slot only (code 200 of 296 accepted in every arm; math 187 of 384 against 213 of 258). The controller's block rule drafts 3 after a miss and the cap (4) after a full round, per slot, so the draft batch mixed blocks of 3 and 4. `LLAMA_SPEC_EV_BMIN=4` (every slot drafts 4) on the unfixed binary: math back to 210 of 261, the window 32.8 -> 40.7 t/s (`udn16-sb4-nosnap*`). That named the batch; the code named the row order.
+
+**The fix:** a ubatch records the batch index of each of its tokens (`llama_ubatch::data_t::batch_idx`) and the rows are copied in runs to those positions. One sequence, or equal lengths in batch order, is one run at the old offset.
+
+**Measured on the fixed server** (same arms, texts unchanged everywhere):
+- three slots, blocks of 3 and 4 mixed (budget 16, `LLAMA_SPEC_EV_SNAP=0`): **32.8 -> 40.2 t/s**, 527 of 1378 -> 580 of 1172 accepted.
+- **two slots under today's pick, nothing else changed: 870 -> 716 tokens drafted for 356 -> 358 accepted, the batch done in 22.5 -> 21.1 s (-6%)**, the window rate the same (35.5). Its two prompts are 192 and 78 tokens: prefilled together, each slot's drafter had been given part of the other's features, and the stream that ran on alone at depth 7 paid for it.
+- two slots at budget 16: 30.8 -> 32.5 (still below budget 8's 35.5).
+- the budget table again, all-streams-generating t/s, budget 8 -> wide from 3: 3 slots 37.7 -> 42.1 (+12%), 4 slots 49.4 -> 57.8 (+17%), 5 slots 50.3 -> 60.4 (+20%), 6 slots 52.7, 7 slots 57.9, 8 slots 60.0 -> 62.7 (+4%). The first table's conclusions stand. The speculation-off arms read 0.7% lower than hours earlier (50.68 -> 50.31, 60.47 -> 60.02): that is the size of the machine's drift tonight, and the 1-2% the speculating rows lost against the first table is not separated from it.
+
+Not done: the drafter still runs a second graph when blocks differ (the odd token in its own ubatch); padding the blocks to one length would make it one ubatch. With the snap the pick never mixes blocks.
+
+### The mixed coordinator arm, and the second defect it found (2026-11-13; fixed on this branch, `bec50c7a6`; PROD HAS IT)
+
+Owner: "I agree about running the mixed coordinator either way." `perf/udn16-harness/mixcoord.sh`: the 96K coordinator on slot 0 (102400) + three executors (8192 each), `--ctx-seq-sizes`, ud pick, Turbo4, phases execs / solo / mix.
+
+**The first arm, prod's binary and pick, was broken before any budget entered:** the executors accepted 51 of 1788 drafts alone (JSON 0 of 311) and ran 22.1 t/s together where four equal 8192 slots run 38. The texts were right.
+
+**The ladder that found it** (`perf/udn16-harness/execacc.sh`, three executors alone, 200 tokens, ~3.5 min an arm; accepted / drafted per slot):
+
+| arm (prod binary unless noted) | slot 1 | slot 2 | slot 3 |
+|---|--:|--:|--:|
+| `--ctx-seq-sizes 102400,8192,8192,8192` | 9 / 189 | 10 / 188 | 4 / 201 |
+| four slots of 102400 (split) | 92 / 113 | 87 / 129 | 96 / 102 |
+| `--ctx-seq-sizes 8192,8192,8192,8192` | 92 / 113 | 87 / 129 | 96 / 102 |
+| mixed, `LLAMA_DRAFT_EVICT_FIRST=0` | 9 / 189 | 10 / 188 | 4 / 201 |
+| mixed, `LLAMA_DRAFT_WINDOW=1024` | 9 / 189 | 10 / 188 | 3 / 204 |
+| mixed, the DFlash2 drafter | 93 / 112 | 89 / 125 | 97 / 101 |
+| mixed, drafter cache q8_0 | 9 / 189 | 10 / 188 | 4 / 201 |
+| mixed, ONE executor (slot 1), coordinator slot 16384 / 60000 / 70000 | 9 / 564 each | | |
+| mixed, probe: the drafter's size list cleared (uniform drafter cache, target still mixed) | 92 / 113 | 87 / 129 | 96 / 102 |
+
+So: mixed sizes only, DSpine only, any offset, one sequence is enough, the cache type does not matter (identical counts = the drafter reads nothing), and it is the DRAFTER's packed cache. `DFLASH_TRACE=1`: identical feature hashes in, the first draft's lattice already different. `LLAMA_TRACE_DUMP` on that draft graph, layer 0, nodes aligned by name (the two layouts differ in node count; `trace-nodediff.py` aligns by position and reported noise): Q, K, V and both cache writes identical, **the first differing node is `FLASH_ATTN_EXT`**. `GGML_FA_DEBUG=1`: the drafter's pipeline is `kernel_flash_attn_ext_qt_f16_dk128...` with no `_kvl=1_kvo=1`, every target pipeline has both.
+
+**Cause.** A mixed-size cache has no stream stride: `get_k` / `get_v` return views at the buffer base and the attention op's `kv_off` input carries each stream's first cell. Only the plain attention input (`llm_graph_input_attn_kv`) created it. The DSpine drafter file declares a sliding window, so its graph builds the interleaved-window input (`llm_graph_input_attn_kv_iswa`), whose `build_attn` passed neither `kv_len` nor `kv_off`: every stream read stream 0's cells. DFlash2 has no sliding window and takes the plain path. The drafter context inherits the target's size list (`common_base_params_to_speculative`). The model-level check allows a mixed list on the iSWA cache; nothing asserted that a stride-0 view came with its offsets.
+
+**Since when.** The 2026-11-12 DSpine adoption. The mint's own long multi-slot arm has it on disk: executors 11.7 / 15.2 / 14.0 t/s with 18/24, 56/77, 50/97 accepted on Nov 10 (DFlash2), 7.7 / 7.6 / 7.5 t/s with 3/39, 6/195, 4/201 on Nov 12 - and the gate printed PASS both times, because it compares texts. One slot is not affected (no list), nor are equal-size slots.
+
+**Fix** (`src/llama-graph.{h,cpp}`): the iSWA input carries `kv_len` / `kv_off` per half when that half is non-uniform (a uniform half creates nothing: those graphs are unchanged), and `build_attn_mha` asserts that a stride-0 cache view has its offsets. After: 92/113, 87/129, 96/102 at 12.3-13.3 t/s in the mixed layout; q4 8/194, 11/187, 6/197 at 9.0 t/s -> 94/110, 81/145, 97/101 at 14.7-16.6. **`run-multislot-gate.sh` now fails an arm whose accepted share is under 25%** (replayed over the records: Nov 10 passes, Nov 12 fails on six rows); on the fixed binary the short arm and the long arm in the classes layout pass with every sha on its reference (`udn16-nov13-msgate3`: executors 15.4 / 13.4 / 12.2 t/s, 55/80, 45/112, 19/24; mix coordinator 14.25 against the Nov 12 mint's 12.23).
+
+**The mixed coordinator arm itself** (`udn16-mix2`: both arms on this branch with the ubatch-order fix and the uniform-drafter PROBE, which was the state when they ran; the final fix reproduces the executor-only arm of the probe to the token and the tenth of a t/s, the 22-minute arms were not repeated on it):
+
+| | prod today | budget 8, fixed | wide from 3 + tile, fixed | wide vs budget 8 |
+|---|--:|--:|--:|--:|
+| executors alone, all generating | 22.1 t/s (51 / 1788) | 37.6 (864 / 1017) | 42.1 | +12% |
+| executors beside the coordinator | 18.7 (88 / 1743) | 31.3 (848 / 970) | 35.0 | +12% |
+| coordinator beside the executors | 9.51 | 9.55 | 9.35 | -2% |
+| coordinator alone (the controller, a statistical arm) | 21.6 | 21.8 | 21.6 | |
+
+In the mix the wide budget gives the three executors +12% and costs the coordinator 2%: 40.8 -> 44.4 t/s in total. September's q4 reading of this arm at budget 16 (executors -5%, coordinator -5.5%, `per-slot-ctx.md`) does not carry over to ud with the tile and a cap the controller can verify. The coordinator's own acceptance goes 273 of 347 drafted to 351 of 742: it drafts three deep instead of one and keeps its rate.
 
 **Proposed, not picked** (ud manifest, class SPEC, they need the two tile entries): `LLAMA_SPEC_SLOT_BUDGET_WIDE=16`, `LLAMA_SPEC_SLOT_BUDGET_WIDE_FROM=3`. One slot is untouched by construction and two slots keep budget 8.
 
@@ -138,4 +197,4 @@ Every slot pays the wider round and a stream that accepts little gets nothing ba
 
 ## Harness (`perf/udn16-harness/`, all take `B=<tree>`; results `kvquant-experiments/results/udn16-nov13/` and `results/udn16-nov13-*`)
 
-`ident.sh` (seeded dumps, flag off vs on; 13 min per arm - run it detached), `percall.sh`, `ingraph.sh`, `multislot.sh`, `census.sh`, `batch2.sh` (widths 9 and 12 + the prod multiset compare). `slotbudget.sh` (arms `N:b8`, `N:b16`, `N:b12`, `N:b8w16`, `N:b8w16f3`, with `:dD` for a pinned depth; logs `udn16-nov13/slotbudget-*.log`, tags `udn16-sb*`).
+`ident.sh` (seeded dumps, flag off vs on; 13 min per arm - run it detached), `percall.sh`, `ingraph.sh`, `multislot.sh`, `census.sh`, `batch2.sh` (widths 9 and 12 + the prod multiset compare). `slotbudget.sh` (arms `N:b8`, `N:b16`, `N:b12`, `N:b8w16`, `N:b8w16f3`, with `:dD` for a pinned depth; logs `udn16-nov13/slotbudget-*.log`, tags `udn16-sb*`). `execacc.sh` (executor acceptance by layout: the collapse ladder), `mixcoord.sh` (the coordinator + executors arm; `ARMS="name:binary-tree:b8|wide"`).

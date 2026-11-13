@@ -36,6 +36,7 @@ for s in (1, 2, 3):
     exp = ref[s-1] if len(ref) == 3 else '(unrecorded)'
     st = 'ok' if (len(ref) != 3 or r['sha1'] == exp) else 'SHA MOVED'
     if len(ref) == 3 and r['sha1'] != exp: ok = False
+    if (r['draft_n'] or 0) >= 20 and acc < 0.25: ok = False; st += ' ACCEPTANCE COLLAPSED'   # the text is right at any acceptance (see the long arm)
     print(f"  slot {s} {r['prompt']:<22} sha={r['sha1']} ref={exp} acc={acc*100:4.1f}% n={r['predicted_n']} {st}  {r.get('text','')[:48]!r}")
 print('  multislot gate: ' + ('PASS' if ok else 'FAIL') + ('' if len(ref) == 3 else ' (no reference on this line yet - record these shas)'))
 sys.exit(0 if ok else 1)
@@ -75,8 +76,12 @@ for r in sorted(rs, key=lambda r: ({'execs': 0, 'solo': 1, 'mix': 2}[r['phase']]
     key = f"{r['phase']}:{r['id_slot']}"; exp = ref.get(key, '(unrecorded)')
     st = 'ok' if (not ref or r['sha1'] == exp) else 'SHA MOVED'
     if ref and r['sha1'] != exp: ok = False
+    # a sha cannot see the drafter: the 2026-11-12 mint passed this arm with the executors at 4 of 201 drafts accepted
+    # (the DSpine drafter read slot 0's cells in this mixed-size layout, perf/ud-skinny-n16.md). Fail under 25%.
+    dn = r.get('draft_n') or 0; da = r.get('draft_n_accepted') or 0
+    if dn >= 20 and da < 0.25*dn: ok = False; st += ' ACCEPTANCE COLLAPSED'
     got.append(f"{key}:{r['sha1']}")
-    print(f"  {key:8} {(r.get('prompt') or 'coord')[:20]:<20} sha={r['sha1']} ref={exp} tps={r['tps']:6.2f} {st}")
+    print(f"  {key:8} {(r.get('prompt') or 'coord')[:20]:<20} sha={r['sha1']} ref={exp} tps={r['tps']:6.2f} acc={da}/{dn} {st}")
 print('  multislot long arm: ' + ('PASS' if ok else 'FAIL') + ('' if ref else ' (no reference on this line yet - record: ' + ' '.join(got) + ')'))
 sys.exit(0 if ok else 1)
 PY
