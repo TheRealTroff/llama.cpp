@@ -529,6 +529,13 @@ public:
     ggml_tensor * self_k_rot_swa = nullptr;
     ggml_tensor * self_v_rot_swa = nullptr;
 
+    // per-slot context sizes: a cache half whose streams differ in size is read from the buffer base and needs the
+    // per-stream extent and first cell, as llm_graph_input_attn_kv does (nullptr for a uniform half)
+    ggml_tensor * self_kv_len     = nullptr; // I32 [n_stream]
+    ggml_tensor * self_kv_off     = nullptr; // I32 [n_stream]
+    ggml_tensor * self_kv_len_swa = nullptr; // I32 [n_stream]
+    ggml_tensor * self_kv_off_swa = nullptr; // I32 [n_stream]
+
     const llama_hparams hparams;
     const llama_cparams cparams;
 
