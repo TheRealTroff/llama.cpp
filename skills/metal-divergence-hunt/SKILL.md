@@ -271,7 +271,18 @@ drafter on the SAME build before calling it the drafter's.
 
 A drafter defect never moves a sha, so no text gate sees it. Two were in prod on 2026-11-13: per-token feature rows stored in
 ubatch order (wrong rows for every sequence after the first when lengths differ) and the DSpine drafter reading slot 0's cells
-in every mixed-size `--ctx-seq-sizes` layout (4 of 201 drafts accepted; the mint's gate printed PASS). What worked, in order:
+in ~~every mixed-size~~ a `--ctx-seq-sizes` layout with a slot under the drafter's window cells beside a larger one (4 of 201 drafts
+accepted; the mint's gate printed PASS).
+
+**State the works/fails rule as a prediction and run both sides before writing the cause down.** The first write-up said "DFlash2
+has no sliding window, so it takes the other attention path" - never checked against the file, and wrong: both files declare one
+(2048 against 8192) and build the same graph. The window's size decides whether the drafter cache's per-slot size list is mixed.
+Two arms on the unfixed binary settled it in four minutes: the failing drafter with slots large enough to make the list uniform
+(fine), the "exempt" drafter with slots small enough to make it mixed (collapsed). A fix that works does not prove the story
+about why the other configuration was fine; dump the GGUF keys (`gguf-py` `GGUFReader`) and the `-lv 4` cache-size lines
+(`creating SWA KV cache`, `per-stream context sizes`) instead of inferring them.
+
+What worked in the hunt, in order:
 
 1. **Read the accepted / drafted pair per slot, not the aggregate** (`draft_n_accepted / draft_n` in every result JSON, `draft
    acceptance` in the server log). A slot at 3% beside a slot at 80% names the axis; "the first slot is fine, the others are

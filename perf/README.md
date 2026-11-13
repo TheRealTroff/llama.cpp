@@ -73,8 +73,11 @@ PASS on both lines. Both against the references re-recorded this evening (below)
 
 **2026-11-13: TWO DRAFTER-SIDE DEFECTS IN PROD, fixed on `exp/ud-skinny-n16`, NOT YET ON PROD (`perf/ud-skinny-n16.md`).** Texts are
 right in both; only acceptance and speed are hit, which is why every sha gate passed.
-(1) **Mixed-size `--ctx-seq-sizes` layouts with the DSpine drafter (since the Nov 12 adoption, both lines):** every slot but slot 0
-drafts from an empty cache - the drafter's sliding-window attention path did not pass the packed cache's per-stream offset. ud,
+(1) **~~Mixed-size `--ctx-seq-sizes` layouts~~ `--ctx-seq-sizes` layouts with a slot under 8704 cells beside a larger one (8192 executors
+beside a coordinator; 12288 executors are NOT hit), DSpine drafter (since the Nov 12 adoption, both lines):** every slot but slot 0
+drafts from an empty cache - the drafter's sliding-window attention path did not pass the packed cache's per-stream offset. The
+file's window (8192; DFlash2's is 2048) sizes the drafter cache per slot, and the adoption made that list mixed-size; DFlash2 has
+the same defect under 2560 cells (measured on prod's binary, `ud-skinny-n16.md` "Cause"). ud,
 102400 + 3 x 8192: executors 9/189, 10/188, 4/201 accepted at 7.4 t/s (four equal slots: 92/113 at 12.7). The Nov 12 mint's long
 multi-slot arm shows it (7.5 t/s, 4 of 201) and printed PASS. Fix `bec50c7a6`; `run-multislot-gate.sh` on the branch fails an arm
 under 25% acceptance. One slot and equal-size slots are not affected.
