@@ -39,6 +39,7 @@ Decode t/s, pinned depth 3 -> the pick's controller {3,7} (p1 / p2 where they di
 - **The mix sets the headline**: thinking + prose = 83% of this session's tokens, so the session number is +3.5..4%, under the prompt corpus's +5.7% (ud) / +10.7% (q4). A session with more code written or more tool calls sits higher.
 - **By context** (ud d3 -> controller): 0-8K 32.1 -> 32.4/33.0, 8-16K 30.7 -> 33.6/32.5 (670 tokens), 16-32K 28.1 -> 29.0, 32-64K 28.1 -> 29.5/29.1. No fade to 43K. q4: +7% / +10% / +0.5% / +6%.
 - **Repeatability**: pinned depth 3 reproduces the script on 37/37 turns in both ud passes and is equal to two decimals; the controller's two passes are within 0.4% (ud) / 0.7% (q4). k hist ud 3:3661 7:927, q4 3:3562 7:1099 (depth 7 on ~20-24% of rounds).
+- **Comparing two drafter files (2026-11-16):** a pinned depth repeats its text for ONE drafter, not across drafters - on this script with Turbo4 two drafter files part on about half the turns, and the whole-session committed-per-round then moves by 2-4% from the text alone. Run both arms with `LV=5` and read them with `perf/drafter-pair.py <depth> base=<TAG> arm=<TAG>` (paired on the tokens both arms committed, block bootstrap). `edit11` held one text on 46/46 turns at depths 7 and 15 and is the script to use first; `KV=f16 CTX=49152` holds 34/37 on this one. `dspine.md`, "Drafter weight precision".
 
 ## The edit session (`edit11`, 2026-10-01 night; owner: the 16-32K plateau "is more related to the content than the length ... start with 4 and then do 1")
 
