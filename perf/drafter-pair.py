@@ -2,7 +2,8 @@
 """drafter-pair.py - compare drafter files on a pinned-depth session replay (perf/run-session.sh with LV=5).
 
   drafter-pair.py <depth> <name>=<TAG> [<name>=<TAG> ...]        (the first arm is the base)
-reads <TAG>-d<depth>-p1.json and .server.log from kvquant-experiments/results.
+reads <TAG>-d<depth>-p1.json and .server.log (or .server.log.zst) from kvquant-experiments/results, or from OUT=<dir>
+(an offloaded run: OUT=/Volumes/offload/play-archive/kvquant-experiments/drafterf16-nov16).
 
 A pinned depth fixes the verify width, not the text: two drafter files can land on different texts in the
 same turn (pilot10, Turbo4: about half the turns; edit11, Turbo4: none; pilot10, f16 KV: 3 of 37 - see
@@ -12,9 +13,8 @@ COMMON PREFIX of every turn: the tokens both arms committed before their texts p
 'next token' debug lines, hence LV=5), rounds counted by their start position. Same tokens, same positions,
 only the drafter differs. Interval = bootstrap over 128-token blocks of that prefix.
 """
-import json, random, re, sys
+import json, os, random, re, subprocess, sys
 
-import os
 OUT = os.environ.get("OUT", "/Users/troff/play/kvquant-experiments/results")
 KINDS = ("think", "prose", "code", "tool")
 BLOCK = 128
@@ -23,10 +23,16 @@ RE_ACC = re.compile(rb"task (\d+) \| accepted (\d+)/(\d+) draft tokens")
 RE_PROF = re.compile(rb"spec-prof (\w+)\s+n =\s*(\d+), avg =\s*[\d.]+ ms, total =\s*([\d.]+) ms")
 
 
+def server_log(path):
+    if os.path.exists(path):
+        return open(path, "rb")
+    return subprocess.Popen(["zstd", "-dc", path + ".zst"], stdout=subprocess.PIPE).stdout
+
+
 def load(tag, depth):
     rows = json.load(open(f"{OUT}/{tag}-d{depth}-p1.json"))["rows"]
     tasks, order, prof = {}, [], {}
-    for line in open(f"{OUT}/{tag}-d{depth}-p1.server.log", "rb"):
+    for line in server_log(f"{OUT}/{tag}-d{depth}-p1.server.log"):
         m = RE_TOK.search(line)
         if m:
             t = int(m.group(1))
