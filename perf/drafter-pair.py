@@ -2,8 +2,9 @@
 """drafter-pair.py - compare drafter files on a pinned-depth session replay (perf/run-session.sh with LV=5).
 
   drafter-pair.py <depth> <name>=<TAG> [<name>=<TAG> ...]        (the first arm is the base)
-reads <TAG>-d<depth>-p1.json and .server.log (or .server.log.zst) from kvquant-experiments/results, or from OUT=<dir>
-(an offloaded run: OUT=/Volumes/offload/play-archive/kvquant-experiments/drafterf16-nov16).
+reads <TAG>-d<depth>-p1.json and .server.log (or .server.log.zst) from kvquant-experiments/results, or from
+OUT=<dir>[:<dir>...], first hit wins (an offloaded run against a new local one:
+OUT=/Users/troff/play/kvquant-experiments/results:/Volumes/offload/play-archive/kvquant-experiments/drafterf16-nov16).
 
 A pinned depth fixes the verify width, not the text: two drafter files can land on different texts in the
 same turn (pilot10, Turbo4: about half the turns; edit11, Turbo4: none; pilot10, f16 KV: 3 of 37 - see
@@ -15,7 +16,7 @@ only the drafter differs. Interval = bootstrap over 128-token blocks of that pre
 """
 import json, os, random, re, subprocess, sys
 
-OUT = os.environ.get("OUT", "/Users/troff/play/kvquant-experiments/results")
+OUT = os.environ.get("OUT", "/Users/troff/play/kvquant-experiments/results").split(":")
 KINDS = ("think", "prose", "code", "tool")
 BLOCK = 128
 RE_TOK = re.compile(rb"task (\d+) \| n_gen = (\d+), n_remaining = -?\d+, next token:\s*(\d+)")
@@ -23,16 +24,24 @@ RE_ACC = re.compile(rb"task (\d+) \| accepted (\d+)/(\d+) draft tokens")
 RE_PROF = re.compile(rb"spec-prof (\w+)\s+n =\s*(\d+), avg =\s*[\d.]+ ms, total =\s*([\d.]+) ms")
 
 
+def find(name):
+    for d in OUT:
+        for cand in (f"{d}/{name}", f"{d}/{name}.zst"):
+            if os.path.exists(cand):
+                return os.path.realpath(cand)
+    sys.exit(f"{name}[.zst] not found in {OUT}")
+
+
 def server_log(path):
-    if os.path.exists(path):
-        return open(path, "rb")
-    return subprocess.Popen(["zstd", "-dc", path + ".zst"], stdout=subprocess.PIPE).stdout
+    if path.endswith(".zst"):
+        return subprocess.Popen(["zstd", "-dc", path], stdout=subprocess.PIPE).stdout
+    return open(path, "rb")
 
 
 def load(tag, depth):
-    rows = json.load(open(f"{OUT}/{tag}-d{depth}-p1.json"))["rows"]
+    rows = json.load(open(find(f"{tag}-d{depth}-p1.json")))["rows"]
     tasks, order, prof = {}, [], {}
-    for line in server_log(f"{OUT}/{tag}-d{depth}-p1.server.log"):
+    for line in server_log(find(f"{tag}-d{depth}-p1.server.log")):
         m = RE_TOK.search(line)
         if m:
             t = int(m.group(1))

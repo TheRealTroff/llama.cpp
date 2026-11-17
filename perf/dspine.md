@@ -1,6 +1,6 @@
 # DSpine drafter (tencent/Qwen3.8-27B-DSpine-b16) on the fork (2026-11-11, owner: "I would like to try this ... I would rather you wrote the new code")
 
-Addendum, 2026-11-16 (the status lines below stand): **an F16 drafter file raises acceptance by about 0.8%** (committed per round against the pick's Q4_0 file on 64K paired tokens, interval +0.3 .. +1.4%; no single cell above +1.2% except a 2.9K-token one) **and costs 9-10 ms per round, so it is 3-5% slower.** The published BF16 file run as it is (2026-11-17) is the F16 file to within 0.1%. Section "Drafter weight precision" at the end; branch `exp/drafter-f16`.
+Addendum, 2026-11-16 (the status lines below stand): **an F16 drafter file raises acceptance by about 0.8%** (committed per round against the pick's Q4_0 file on 64K paired tokens, interval +0.3 .. +1.4%; no single cell above +1.2% except a 2.9K-token one) **and costs 9-10 ms per round, so it is 3-5% slower.** The published BF16 file run as it is (2026-11-17) is the F16 file to within 0.1%. Also 2026-11-17: a Q4_0 drafter quantized in one step from BF16 is level with the pick file (-0.1%), and the drafter's round time is broken down by component - the target's output head is 26-37% of it. Last section. Section "Drafter weight precision" at the end; branch `exp/drafter-f16`.
 
 Status, 2026-11-12 evening: **MINTED** (owner: "All looks good I think. Merge and mint."), together with the GQA cap at 16 and split-K: `prodpick-nov12-dspine-ks8-{q4,ud}`, prod `28b2529f1`. The table is in `perf/README.md` "The prod pick". In one line: thinking on, the picks are +11% (q4) / +14% (ud) over the Nov 11 DFlash2 readings; thinking off, ud Turbo4 +8% and q4 Turbo4 600 1-4% below DFlash2's record; every multi-slot and vision arm passes on the references re-recorded that evening (`perf/splitk-single-op.md` section 10).
 
@@ -390,3 +390,43 @@ Two or three rounds apart in three to four thousand: the 103,745 values the F16 
 **Reading.** Acceptance at 44-53% on thinking and prose is the drafter model and what it is given (five layers on features of a 4-bit target), not rounding in its own weights: 4.5 bits and 16 bits propose the same tokens to within a percent. A clean BF16 -> Q4_0 quantization of the drafter (item 3 of `drafter-quant-routing.md`, now possible from the BF16 file) has at most that 0.8% to recover at no round cost - the one cheap thing left here, not built. Not measured: the q4 line, the controller arm, a BF16 TARGET (the card's setting - the drafter was trained on bf16 features; that would be the next place to look for acceptance, and a 27B bf16 target does not fit this machine's 48 GiB).
 
 **A pinned depth does not pin the text across drafter files.** pilot10 on Turbo4: the F16 and Q4_0 arms part on 19 of 37 turns at depth 7 (21 for Q4_K_M, 21 at depth 15), typically 10-100 tokens into the turn (a line number in a tool call, ` lines` / ` the`). The same session with an f16 KV cache: 3 of 37. edit11 on Turbo4: 0 of 46 at depth 7 and 0 of 46 at depth 15, with different round boundaries on 37 of the 46 at depth 7. The whole-session number on each arm's own text is then worthless for a 1% question: Q4_K_M reads -3.8% against Q4_0 there and +0.0% on the paired tokens; F16 -2.2% and +0.8%. Not explained here. In 5 of the 19 the two arms had identical round boundaries inside the turn up to the parting token, so the difference came in with the turn's history (the cache a turn starts from was written by the previous turns' verify rounds, whose boundaries depend on the drafter) - consistent with the known Turbo4 controller-arm forks, but no margin was measured at any parting token and nothing says why edit11 holds. Open.
+
+## The Q4_0 drafter quantized in one step, and where the drafter's round time goes (2026-11-17)
+
+**A single-step Q4_0 file is level with the pick file** (owner: "Whats unclean about the Q4_0 drafter we have now?", then "Yeah, build it and run the editing session"). The pick file is the published Q4_K_M requantized to Q4_0; `~/play/Qwen3.8-27B-DSpine-b16-pureQ4_0-fromBF16-SOA-V1-FOLD-UD.gguf` is the same recipe from the BF16 source (`llama-quantize --pure <bf16> <out> Q4_0`, `llama-gguf-repack --verify --exclude 'dspine_'`, `llama-dspine-fold`; same size, same tensor types). Weight error against BF16, relative RMS over the first 4.2M values of each of the 37 quantized tensors: **8.75% in one step, 10.90% for the pick file (1.25x; 1.15-1.28x by tensor kind)** - the two roundings add about in quadrature (6.5% from the Q4_K_M step). Acceptance, edit11, Turbo4, TAG `drafterf16-nov17-edit11-q40bf` against the Nov 16 pick-file arms:
+
+| depth | generated, pick / one step | paired tokens | turns with one text | rounds, pick / one step | delta | 95% |
+|---|--:|--:|--:|--:|--:|---|
+| 7 | 22,253 / 22,253 | 22,207 | 46 / 46 | 4,245 / 4,250 | -0.12% | -1.01 .. +0.78% |
+| 15 | 21,921 / 21,914 | 15,936 | 41 / 46 | 2,510 / 2,512 | -0.08% | -1.33 .. +1.20% |
+
+Accepted over drafted at depth 7: 59.8% (pick) / 59.7% (one step) / 60.1% (BF16). Nothing to adopt: a quarter less weight error does not show, consistent with all of it being worth 0.8%. The depth-15 arm is the first edit11 run whose text parted from another drafter's (5 turns; on its own text it reads -4.6%), so "edit11 holds one text" is not a rule. The owner used the machine during these two runs: the counts do not depend on load, the arm's timings are not quoted.
+
+**Where the drafter's time goes** (owner: "find out what the drafter round time is and how it's distributed"). `run-w8-decomp.sh`, `LINES="ud q4" DEPTHS="7 3" STEPS="anchor metalprof metalgroups"`, TAG `drafter-round-nov17`, prod `247456561` (binary 11-13 08:18), the pick's drafter, benchprompt (8.3K tokens, thinking off, the drafter window full), Turbo4, 300 tokens, an idle machine. The round, unprofiled (`anchor`):
+
+| line, depth | round ms | verify (`dec_syn_tg`) | drafter (`draft_call`) | drafter share | of it: lattice sync (the GPU wait) | noise decode (encode + submit) |
+|---|--:|--:|--:|--:|--:|--:|
+| ud, 3 | 95.7 | 84.5 | 11.1 | 11.6% | 10.43 | 0.67 |
+| ud, 7 | 141.1 | 126.8 | 14.3 | 10.1% | 13.44 | 0.79 |
+| q4, 3 | 85.6 | 75.8 | 9.8 | 11.4% | 9.12 | 0.67 |
+| q4, 7 | 113.6 | 101.1 | 12.5 | 11.0% | 11.68 | 0.75 |
+
+(outside `draft_call`, per round: feature encode 0.06 ms + inject and sync 0.15-0.18 ms.) The drafter's GPU time by component, `GGML_METAL_PROFILE=1` (one encoder per op, so serialized: the parts sum to 12-22% more than the wall above), ms per round, read with `perf/drafter-ops.py`:
+
+| component | ops per round | ud, 3 | ud, 7 | q4, 3 | q4, 7 |
+|---|--:|--:|--:|--:|--:|
+| output head (the TARGET's `output.weight`, 248,320 rows) | 1 | 4.35 (37%) | 5.46 (35%) | 2.97 (28%) | 3.71 (26%) |
+| ffn up / gate / down | 15 | 3.22 | 4.54 | 3.28 | 4.41 |
+| attention q / k / v / o | 31 | 1.40 | 2.32 | 1.40 | 2.34 |
+| attention over the 8448-key window | 5 | 0.83 | 1.26 | 0.84 | 1.26 |
+| `fc` (feature fusion, 25600 -> 5120) | 1 | 0.36 | 0.47 | 0.36 | 0.46 |
+| bridge projections (BF16) | 25 | 0.49 | 0.63 | 0.49 | 0.62 |
+| top-k | 1 | 0.08 | 0.13 | 0.08 | 0.13 |
+| small ops | 186 | 1.00 | 1.03 | 1.32 | 1.30 |
+| **sum (serialized)** | | **11.72** | **15.82** | **10.74** | **14.22** |
+
+- **The head is the largest item and it is the target's.** The drafter file has no head (the owner: "I'm pretty sure we didn't keep a Q6_K head in the dflash2 drafter" - neither drafter file ever carried one); the graph takes `model_other->output` unless the drafter file has its own `output.weight` (`dflash.cpp`, "lm_head from the target model"). On ud that is the Q6_K SoA head, 1.05 GB per call; on q4 the Q4_0 SoA head, 0.72 GB. **The whole ud - q4 difference in drafter time is that one matmul** (5.46 - 3.71 = 1.75 ms serialized, 13.44 - 11.68 = 1.76 ms of wall at depth 7). The target runs its own head pass as well (ud 5.6 ms): a ud round reads the Q6_K head twice, ~11 ms of 141.
+- **At depth 3 the drafter's large matmuls sit on the byte floor** (group walls, `GGML_METAL_PROFILE=2`: head 241-243 GB/s = 0.96-0.97 of the 252 GB/s floor, ffn 226-244 GB/s); at depth 7 they run at 0.74-0.77 of it (head 192-195 GB/s, ffn 167-186). The head's group holds nothing else: its wall is its serialized time.
+- The body (ffn + attention projections + `fc`) is 43-51% of the sum, the 186 small ops 7-12%, the bridge 4%.
+- Once per cold prompt, not per round: injecting the 8.3K-token context into the drafter window, 600-670 ms serialized (16 batches of 512 through `fc` and the k/v projections).
+- **Not built, owner's area** (`drafter-graph-count.md` item 5 said the same of DFlash2 at ~30%): a cheaper head on the drafter side. The loader already takes a drafter-file `output.weight`; a Q4_0 SoA head there would put ud's drafter at q4's head cost (-1.75 ms per depth-7 round, -1.4 ms per depth-3 round, 1.2-1.4% of the round) for 0.72 GB more memory and an acceptance question nobody has measured (q4 runs exactly that pairing today: Q4_0 head, ud fold table). A reduced draft vocabulary (`d2t`) exists for DFlash files; the DSpine loader refuses it.
