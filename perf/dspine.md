@@ -35,7 +35,7 @@ The code bridge, after layer l (so nobody needs to re-read Tencent's source): ev
 - Kill switches: `LLAMA_DSPINE_WRITE=0` (no bridge writes), `LLAMA_DSPINE_REFINE=0` (lattice = first-pass logits).
 - NOT ported: the HF -> GGUF converter path (`conversion/qwen.py`). The published GGUF (aj9o9, Q4_K_M with the bridge projections kept BF16) loads as is after the fold; a pure-Q4_0 SoA drafter file needs the converter or a requant from the published BF16.
 
-Files: `~/play/Qwen3.8-27B-DSpine-b16-Q4_K_M.gguf` (published, 1.26 GB), `~/play/Qwen3.8-27B-DSpine-b16-Q4_K_M-FOLD-UD.gguf` (+ the table from the ud file's Q6_K head; used on both lines here - a drafter only proposes).
+Files (BOTH DELETED 2026-11-17 evening, owner: "Only keep what we plan to use going forward" - the pick's pure-Q4_0 SoA file below is the one DSpine file on disk; the published file is `aj9o9/Qwen3.8-27B-DSpine-b16-GGUF`, sha256 `0c6c984ac18611288d7b8f497bc347c4921e8231b1b6abf28650481eaf35ff55`, the folded one is a `llama-dspine-fold` away from it): `~/play/Qwen3.8-27B-DSpine-b16-Q4_K_M.gguf` (published, 1.26 GB), `~/play/Qwen3.8-27B-DSpine-b16-Q4_K_M-FOLD-UD.gguf` (+ the table from the ud file's Q6_K head; used on both lines here - a drafter only proposes).
 
 ## The defect it exposed: `GGML_SSM_CONV_WB=1` loses recurrent state from draft depth 8 (`d9006a401`)
 
@@ -149,7 +149,7 @@ The perfect choice sends 11-13% of rounds deep at 273 ms. Fixed deep depths neve
 
 ### Night of 2026-11-11 (owner: "I think that sounds fantastic. Go for 1-3"): the Q4_0 SoA file, and DSpine against the pick under the controller
 
-**The pure Q4_0 SoA drafter file** (`~/play/Qwen3.8-27B-DSpine-b16-pureQ4_0-SOA-V1-FOLD-UD.gguf`, 1.46 GB): the DFlash2 recipe (`drafter-quant-routing.md`) on the published file - `llama-quantize --allow-requantize --pure ... Q4_0` (the `dspine_*` projections stay BF16, the codebook goes Q4_0), `llama-gguf-repack --verify --exclude 'dspine_'` (26 tensors to `Q4_0_SOA`; the codebook must stay plain, `get_rows`), `llama-dspine-fold` with the ud target. benchprompt (8297 tokens), ud f16, depth 7, window 8192: lattice sync 16.3 -> 13.9 ms (DFlash2 13.4), accepted 222 -> 221 of 300, `9c53aaade052` both. Used for everything below.
+**The pure Q4_0 SoA drafter file** (`~/play/Qwen3.8-27B-DSpine-b16-pureQ4_0-SOA-V1-FOLD-UD.gguf`, 1.46 GB, sha256 `9ffb28f23a331b2fa61a58ac14f43fe0175e3d786df804339de3fc56823c980b`; since 2026-11-17 the only copy of a DSpine file here - its Q4_K_M source is deleted, a rebuild starts with a download): the DFlash2 recipe (`drafter-quant-routing.md`) on the published file - `llama-quantize --allow-requantize --pure ... Q4_0` (the `dspine_*` projections stay BF16, the codebook goes Q4_0), `llama-gguf-repack --verify --exclude 'dspine_'` (26 tensors to `Q4_0_SOA`; the codebook must stay plain, `get_rows`), `llama-dspine-fold` with the ud target. benchprompt (8297 tokens), ud f16, depth 7, window 8192: lattice sync 16.3 -> 13.9 ms (DFlash2 13.4), accepted 222 -> 221 of 300, `9c53aaade052` both. Used for everything below.
 
 **DSpine against the pick, both under the controller** (`run-session.sh` arm `ev`, `pilot10`, Turbo4, LV=3, two alternating passes per line; DSpine = that file + `LLAMA_DRAFT_WINDOW=8192`, the pick's widths {3,7} and seeds unchanged; binary `exp/dspine` 11-11 17:44 for both; TAGs `dspine-ev-nov11-{ud,q4}-{dflash2,dspine}-p{1,2}`):
 
