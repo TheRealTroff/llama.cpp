@@ -1505,6 +1505,13 @@ int32_t llama_memory_recurrent_context::s_copy_ss_peek(int i) const {
     return (int32_t)(idx * mem->size) + src0;
 }
 
+// consecutive source rows are read in place while the delta-net writes the new state of every seq.
+// this is safe only when each seq reads a row of its own cell: rows that are consecutive across
+// two groups (the last cell of one, the first cell of the next) belong to other seqs of the ubatch
+bool llama_memory_recurrent_context::view_rows_own_cell(int32_t row0, uint32_t n_seqs) const {
+    return n_seqs == 1 || (uint32_t) row0 % mem->size == mem->head;
+}
+
 int32_t llama_memory_recurrent_context::s_copy_ss_view_row0(uint32_t n_seqs) const {
     if (n_seqs == 0) {
         return -1;
@@ -1517,6 +1524,9 @@ int32_t llama_memory_recurrent_context::s_copy_ss_view_row0(uint32_t n_seqs) con
         if (s_copy_ss_peek(i) != row0 + (int32_t) i) {
             return -1;
         }
+    }
+    if (!view_rows_own_cell(row0, n_seqs)) {
+        return -1;
     }
     return row0;
 }
@@ -1560,6 +1570,9 @@ int32_t llama_memory_recurrent_context::s_copy_view_row0(uint32_t n_seqs) const 
         if (s_copy_peek(i) != row0 + (int32_t) i) {
             return -1;
         }
+    }
+    if (!view_rows_own_cell(row0, n_seqs)) {
+        return -1;
     }
     return row0;
 }
