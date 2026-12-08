@@ -305,3 +305,31 @@ What worked in the hunt, in order:
 7. A workaround that restores the number is not the cause. The first report of the -14% stopped at "a cap the controller can
    verify reads +12%"; the cause was a defect that also cost the pick's own two-slot arm 6%.
 
+
+## An abort or a quiet state error that needs two slots in one batch (2026-12-07, fork issues #1-#3)
+
+Three defects in one hunt, none reachable with one slot, none seen by the multi-slot gate (split mode, depth 1, 16 tokens).
+What worked, in order:
+
+1. **Read the launch line of the failing server before the code.** `n_slots = ..., kv_unified = ...` in the log: a launch
+   without `-np` is 4 slots on a UNIFIED KV cache, where a multi-slot batch is one ubatch (`split_simple`); every gate and
+   mint is split mode (`split_equal`). Issue #1 lived only there.
+2. **Turn "it happened once in 43 minutes" into a batch shape.** The last slot lines give it: which slot was how many
+   tokens from the end of its prompt (the server ends every prompt with a 4-token batch) or of `max_tokens` (`n_remaining()
+   - 1` caps the draft depth, so the last 3 tokens of a stream draft a shorter block), and which slot had a rollback
+   pending. Check the arithmetic against the timestamps of the report before believing the cause.
+3. **Reproduce at the library level, not through the server**: two sequences, one decode of the shape, a `(tokens of the
+   other seq, tokens rolled back)` matrix. The tiny generated models (`build/bin/test-llama-archs -o <dir>`,
+   `qwen35-dense.gguf`) run an assert-class defect in a second. They are useless for a wrong-VALUE defect unless you compare
+   the recurrent state blob (`LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`) with a relative tolerance: their logits move by 1 ulp for
+   a wrong token. Always include a one-changed-token arm to prove the comparison can see anything.
+4. **On the real model, single-factor control arms** (`perf/rs-arms.cpp`): one reference batch, then arms that each add
+   ONE thing (split, second seq in the ubatch, rollback alone, cells swapped). Route noise on the ud pick is max |dlogit|
+   ~0.1 / KL ~1e-4, one wrong token 2.6 / 1e-1; a defect that is "a little wrong" (KL 1e-2, different every run = a race)
+   sits between and is only visible against the controls. One context alive at a time: four 27B contexts run the GPU out
+   of memory and everything after the first OOM line is garbage.
+5. Then Step 2 (flag stripping) on the one arm that is off. `LLAMA_RS_VIEW=0` (gather instead of the in-place state view),
+   `GGML_GDN_FUSE_WB` unset and `LLAMA_GDN_REPLAY=0` are the three kill switches of the recurrent-state path.
+
+The rule: an in-place read beside a fused write-back is safe only when every reader reads rows it alone writes.
+"Consecutive rows" is not that condition.
