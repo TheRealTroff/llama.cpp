@@ -510,6 +510,7 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     auto org_head = head;
     auto org_xk_n_keep = xk_n_keep;
     auto org_xk_par    = xk_par;
+    auto org_rs_idx    = rs_idx;
 
     bool success = true;
 
@@ -517,6 +518,14 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
         if (!find_slot(ubatch)) {
             success = false;
             break;
+        }
+
+        // a ubatch consumes the pending rollback of its seqs when its inputs are set (s_copy)
+        for (uint32_t s = 0; s < ubatch.n_seqs; ++s) {
+            const auto & cell = cells[head + s];
+            if (!cell.seq_id.empty()) {
+                set_rs_idx(*cell.seq_id.begin(), 0);
+            }
         }
     }
 
@@ -526,6 +535,7 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     head = org_head;
     xk_n_keep = std::move(org_xk_n_keep);
     xk_par    = std::move(org_xk_par);
+    rs_idx    = std::move(org_rs_idx);
 
     return success;
 }
