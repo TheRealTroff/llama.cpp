@@ -7,7 +7,8 @@
 #   perf/serve.sh q4 status     pid, port, /health, the last log lines
 #   perf/serve.sh q4 log        follow the log
 #
-# Knobs (environment): HOST, PORT, KV=turbo4|f16, CTX=<tokens> (replaces the pick's -c), NP=<slots> (-np, CTX each),
+# Knobs (environment): HOST, PORT, KV=turbo4|f16, CTX=<tokens> (replaces the pick's -c), NP=<slots> (-np, CTX each; default 1:
+#   one slot is what the mints gate, and a launch with no -np is 4 slots on a unified KV cache, which no gate runs - fork issue #1),
 #   SIZES=a,b,c (--ctx-seq-sizes, overrides CTX/NP), EFFORT=medium (template default when a client sends no reasoning_effort;
 #   EFFORT=default keeps the template's own xhigh), PREFIX=1 (prefix slot saves of agent base prompts, LLAMA_PREFIX_DIR +
 #   LLAMA_PREFIX_AUTO - perf/prefix-slot-saves.md), B=<tree> (default llama.cpp-prod), LV=<log level>, EXTRA_ARGS="..."
@@ -51,8 +52,7 @@ source "$B/perf/pick.sh"
 pick_check "$LINE" || exit 1
 pick_env "$LINE" "$KV"; pick_args "$LINE" "$KV"
 if [ -n "${SIZES:-}" ]; then CTXARGS=(--ctx-seq-sizes "$SIZES")
-elif [ -n "${CTX:-}" ] || [ -n "${NP:-}" ]; then CTXARGS=(-c $(( ${CTX:-${PICK_ARGS[1]}} * ${NP:-1} )) -np "${NP:-1}")
-else CTXARGS=("${PICK_ARGS[@]:0:2}"); fi
+else CTXARGS=(-c $(( ${CTX:-${PICK_ARGS[1]}} * ${NP:-1} )) -np "${NP:-1}"); fi   # always -np: without it the server takes 4 slots on a unified KV cache
 ARGS=("${CTXARGS[@]}" "${PICK_ARGS[@]:2}" "${PICK_SPEC[@]}")
 [ "$EFFORT" != default ] && ARGS+=(--reasoning-effort "$EFFORT")   # perf/effort-line-position.md: a request with no level renders no sentence
 ENV=("${PICK_ENV[@]}" GGML_METAL_SYNC_TIMEOUT=${SYNC_TIMEOUT:-120})
