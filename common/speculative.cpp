@@ -1480,18 +1480,44 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
+        std::vector<int32_t> n_block(n_seq, 0);
+        std::vector<int32_t> lens;
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            const auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+
+            // per-seq depth from the caller (server slot budget / adaptive depth) bounds the block:
+            // fewer masks = narrower drafter batch AND narrower target verify
+            const int32_t n_draft = dp.n_max > 0 ? std::min(dp.n_max, params.n_max) : params.n_max;
+
+            n_block[seq_id] = n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
+            if (std::find(lens.begin(), lens.end(), n_block[seq_id]) == lens.end()) {
+                lens.push_back(n_block[seq_id]);
+            }
+        }
+
+        // the drafter graph reads a ubatch as equal blocks: one decode per block length
+        // (a slot near its token limit drafts a shorter block than the others)
+        for (const int32_t len : lens) {
+            draft_blocks(dparams, n_block, len);
+        }
+    }
+
+    // draft the sequences whose noise block is n_block_tokens long, in a single decode
+    void draft_blocks(common_speculative_draft_params_vec & dparams, const std::vector<int32_t> & n_block, int32_t n_block_tokens) {
         auto & ctx_dft = params.ctx_dft;
 
         common_batch_clear(batch);
 
-        // build one batch holding every drafting sequence's noise block into a single decode)
-        // record where each block starts and its size
+        // record where each block starts
         std::vector<int32_t> i_block_beg(n_seq, -1);
-        std::vector<int32_t> n_block    (n_seq,  0);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
-            if (!dp.drafting) {
+            if (n_block[seq_id] != n_block_tokens) {
                 continue;
             }
 
@@ -1503,13 +1529,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 apply_window(seq_id, n);
             }
 
-            // per-seq depth from the caller (server slot budget / adaptive depth) bounds the block:
-            // fewer masks = narrower drafter batch AND narrower target verify
-            const int32_t n_draft = dp.n_max > 0 ? std::min(dp.n_max, params.n_max) : params.n_max;
-
-            const int32_t n_block_tokens = n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
             i_block_beg[seq_id] = batch.n_tokens;
-            n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
                 common_batch_add(batch, i == 0 ? dp.id_last : mask_token_id, n + i, { seq_id }, !is_dflash2);
             }
@@ -1541,8 +1561,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             auto & dp = dparams[seq_id];
 
-            const int32_t beg            = i_block_beg[seq_id];
-            const int32_t n_block_tokens = n_block[seq_id];
+            const int32_t beg = i_block_beg[seq_id];
 
             auto * smpl = smpls[seq_id].get();
 
