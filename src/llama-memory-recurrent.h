@@ -244,9 +244,13 @@ public:
     // can replace the copy
     bool s_copy_is_identity(uint32_t n_seqs) const;
 
-    // first source row when the n_seqs source rows are consecutive (row0 + i), else -1: such a
-    // gather is a view of the cache rows (identity, or a uniform rollback slot; always for 1 seq)
+    // first source row when the n_seqs source rows are consecutive (row0 + i) and each seq reads a
+    // row of its own cell, else -1: such a gather is a view of the cache rows (identity, or a
+    // uniform rollback slot; always for 1 seq)
     int32_t s_copy_view_row0(uint32_t n_seqs) const;
+
+    // rows row0 + i belong to the cells of the n_seqs seqs that read them (see the definition)
+    bool view_rows_own_cell(int32_t row0, uint32_t n_seqs) const;
 
 private:
     const llama_memory_status status;
