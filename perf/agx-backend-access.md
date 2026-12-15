@@ -12,6 +12,8 @@
 > are unchanged. Verified: `print-after-all` watch = 177 accesses, `kernel_silu_back_f32` MIR (19 instr) aligns to the native
 > body. The Python must be Apple's (`xcrun python3`, 3.9) for the lldb module; the script re-execs itself there.
 >
+> **State 2026-12-15 (macOS 27.3, Xcode 27.3, Metal Toolchain 27C47, metal 32023.928): the route works unchanged, no script fix.** The toolchain's `lib/` listing and config.yaml are identical to 27.2's, `kernel_silu_back_f32` = the same 19 instructions, and the 27.3 backend emits the same machine IR as 27.2's on the five census kernels. The 27.2-toolchain debug copy is kept at `~/.cache/agx-nt-debug.xcode27.2-toolchain`.
+>
 > **State 2026-11-10 (macOS 27.2.1, Xcode 27.2, Metal Toolchain 27B47, metal 32023.922.4): the route works unchanged.** `VALUE_OFF=112`
 > and the `^AIRNT` breakpoint hold (the script checks the help string; the value byte moved 0x4c0ab88 -> 0x4c06b98 in the new
 > backend, found by name as before), config.yaml is byte-identical (27+ -> `libapplegpu-nt`), `kernel_silu_back_f32` = the same 19

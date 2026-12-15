@@ -152,6 +152,10 @@ Two facts that make the comparison valid and cheap:
 > **Every Xcode update removes the Metal Toolchain component again** (seen 2026-10-24 with Xcode 27.1): if `xcrun metal
 > --version` says "missing Metal Toolchain", re-run the download, then re-verify this route on a COPY of an existing trace
 > (profiling embeds into the bundle) and rebuild `build-air/ggml.metallib` by hand - the census only rebuilds it on a source change.
+> **2026-12-15 (macOS 27.3, then Xcode 27.3 / Metal Toolchain 27C47, metal 32023.928): re-verified twice with the recipe below, no
+> fix needed.** Two things to know when reading its census: `CENSUS_KV=turbo4` and an exported `B` are not optional (without the
+> first the FA row is matched to the f16-cache kernel and reads as a compiler change), and the profile's executed total is scaled
+> per replay (8/7 between two runs on every row), so compare instruction counts and regs/spill, not executed totals.
 > **2026-11-10 (macOS 27.2.1, then Xcode 27.2 / Metal Toolchain 27B47, metal 32023.922): the whole route re-verified in ~10
 > minutes, twice.** An OS or Command Line Tools update alone does NOT remove the toolchain (`xcodebuild -version` is the check; a
 > pending Xcode.app update is App Store only, so ask), but ANY reboot remounts the toolchain cryptex at a new path: run

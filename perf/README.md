@@ -1,8 +1,8 @@
 # perf/ - start here
 
 Small-batch Metal decode and speculative-decoding work on Qwen3.8-27B, M4 Pro (20-core
-GPU, 273 GB/s), macOS 27.2.1 + Xcode 27.2 / Metal Toolchain 27B47 since 2026-11-10 (this line
-said 26.5.2 until then; the OS history is in `kernel-census.md`).
+GPU, 273 GB/s), macOS 27.3 (26C62) + Xcode 27.3 / Metal Toolchain 27C47 since 2026-12-15 (27.2.1 + Xcode 27.2 / 27B47
+from 2026-11-10, 26.5.2 before that; the OS history is in `kernel-census.md`).
 
 **Ranked history of what moved single-stream decode: `what-moved-the-needle.md`**
 (2026-09-05). Read it before proposing a lever - it lists what paid, what was closed, and
@@ -32,6 +32,34 @@ switching branches in a worktree, too: a stale binary from another branch is the
 one level down, and it bit the `GGML_MV_EXT_V2` work on 2026-08-22.
 
 ## The prod pick
+
+**2026-12-15 (owner: "macOS update, how does our GPU tool chain look?", then "I'll let you run those"): macOS 27.2.1 -> 27.3
+(26C62) and Xcode 27.2 -> 27.3 (27C47, Metal Toolchain 27C47, metal 32023.928). No pick change, no manifest change, no rebuild
+(prod `cc8534bce`, binary 12-08 10:50): the gate for the 27.3 OS shader compiler, and the first mint on a binary that carries
+the Nov 13 ud merge and the Dec 8 fixes. Mint `prodpick-dec15-os273-{ud,q4}` (10:29-11:42, a throwaway warm-up pair per line
+first, `osupd-dec15-warm-*`), against `prodpick-nov12-dspine-ks8-*`: ud 14/14 shas equal; q4 13/14 equal, and the 14th
+(turbo4-n3-600-r2) is the other text of that controller arm's Nov 12 pair (`61c00439a03a` x2 today, `61c00439a03a` /
+`f1fb571522e4` then); 0 `fuse-alias` hits in every log; multi-slot split + classes PASS (short + long extents), vision one-slot
++ multi-slot PASS, both lines. The Nov 12 shas stay the records.** t/s against Nov 12: ud -0.5..0.0% on every arm; q4 Turbo4
+arms -0.8..+0.1% but turbo4-n3-600 r1 (32.85 -> 33.96 on the same text, +3.4%; that arm read 32.85 / 33.92 on its two
+texts on Nov 12); q4 f16 arms +3.1..+4.4% (300: 34.85 / 34.83, 600: 37.08 / 36.97, partial 20.59, MTP 24.45, b1 14.89). That
+is a low Nov 12 read, not a change: the two drafter-free q4 f16 arms on Nov 10 / Nov 12 / today are b1 14.92 / 14.29 / 14.89 and
+MTP 24.58 / 23.57 / 24.45 (cause of the Nov 12 read not measured; they were the first arms of that evening). With rounds ~4%
+cheaper the controller took depth 7 one block less often at 300 (block hist 3:48 7:45 -> 3:49 7:44, 205 accepted of 335 -> 327
+drafted), which is the whole 61.2 -> 62.7% acceptance move - same text. Not checked: whether any arm of the mint runs a verify
+width above 8 (the Nov 13 16-column tile). Before the mint: `test-backend-ops test -b MTL0` 15034/15034 under each line's Turbo4
+pick env (`osupd-dec15-tbo-{ud,q4}.log`), and the 5-row ud width-8 census twice (`census-1215-os273-ud-w8-dec` on the 27.2
+toolchain, `census-1215-xc273-ud-w8-dec` on 27.3; details in `kernel-census.md`).
+
+**GPU frequency state during decode, measured for the first time (same mint; `perf/powermetrics-arms.py`).** The owner ran
+`sudo powermetrics --samplers gpu_power,cpu_power,thermal -i 1000 -n 7200 -o kvquant-experiments/results/powermetrics-dec15-mint.txt`
+beside the mint (so this mint's t/s were taken with a 1 s sampler running; its cost was not measured). The GPU has 15 active
+states, 338 -> 1578 MHz (the same table as `ioreg -p IODeviceTree -n sgx` `perf-states`). In all 28 decode windows it sat in the
+top state: 91-100% of the window at 1578 MHz (the reads under 99% are window edges - the windows come from server-log times),
+23.5-29 W GPU on the speculative arms, 24-24.5 W (ud) and 19.6 W (q4) at batch 1. Over all 4157 GPU-busy samples 99.4% of
+active time was at 1578 MHz. Thermal pressure read Moderate for 54% of the mint (first at 10:41, 12 minutes in) and Heavy for
+21 s; the share at 1578 MHz was 99.9% under Moderate and 99.1% under Heavy. So GPU DVFS is not a lever, and this run shows no GPU-frequency mechanism for the 1-2% run-to-run t/s offsets. Still
+unmeasured: the DRAM frequency / fabric state (powermetrics does not report it), which is what the byte floor would depend on.
 
 **2026-11-12 evening (owner: "All looks good I think. Merge and mint."): MINTED - the DSpine drafter (window 8192,
 evict-first), the GQA cap at 16, and split-K (`GGML_MM_SKINNY_KS=8`, merged `61a91c72e` and picked the same evening, NUM-TG,
