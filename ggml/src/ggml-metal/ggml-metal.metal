@@ -1141,6 +1141,10 @@ static inline half2 turbo4_pair_raw_c(device const char * row, short d) { // the
     device const block_turbo4_0 * xb = (device const block_turbo4_0 *) row + d/QK_TURBO;
     return turbo_pairs_4bit_h[xb->qs[(d%QK_TURBO)/2]];
 }
+static inline float2 turbo4_pair_raw_f(device const char * row, short d) {
+    device const block_turbo4_0 * xb = (device const block_turbo4_0 *) row + d/QK_TURBO;
+    return turbo_pairs_4bit[xb->qs[(d%QK_TURBO)/2]];
+}
 // LD forms (perf/ud-model.md step 16 D): the lane's byte for each of the chunk's 8 tiles (dims d0 + 8t + lc, lc
 // even) sits at chunk byte 4t + lc/2. LD 1: four 8-byte loads (2-byte aligned: packed_ushort4), each holding
 // the bytes of two tiles; LD 2: the row's four lanes load one 8-byte slice each and every tile's byte comes
@@ -12389,7 +12393,7 @@ template<
         short GQAH,       // query heads sharing one KV head in this threadgroup grid
     short NSG,        // number of simd groups
     bool  QT = false, // f16 QK form: Q staged transposed, K tiles loaded untransposed, S^T stored transposed (perf/ud-model.md step 9)
-    short TRM = 0,    // TR form (perf/ud-model.md step 16): 0 pair table in constant memory, 1 staged in threadgroup memory, 2 half table (TRH numerics), 3/4 norms folded out (TRN), half table staged / constant
+    short TRM = 0,    // TR form: 0/1 float table constant/staged then half product, 2 half table (TRH), 3/4 folded norms + half table staged/constant, 5/6 folded norms + f32 K/V table constant/staged
     short VU = 2,     // TR form: V loop unroll
     short LD = 0>     // TR form: byte loads per tile (0), 8-byte loads per two tiles (1), one load per chunk + shuffles (2)
 void kernel_flash_attn_ext_impl(
@@ -12859,7 +12863,7 @@ void kernel_flash_attn_ext_impl(
                 // TRM 3: the half pair table there instead (1 KB), norms folded out (see the TRN block below)
                 threadgroup float2 * slut  = (threadgroup float2 *) (shmem_f16 + Q*T + Q*TS);
                 threadgroup half2  * sluth = (threadgroup half2  *) (shmem_f16 + Q*T + Q*TS);
-                if constexpr (TRM == 1) {
+                if constexpr (TRM == 1 || TRM == 6) {
                     for (short i = sgitg*NW + tiisg; i < 256; i += NSG*NW) { slut[i] = turbo_pairs_4bit[i]; }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
@@ -12900,7 +12904,10 @@ void kernel_flash_attn_ext_impl(
                     }
                     FOR_UNROLL (short ccc = 0; ccc < NC; ++ccc) {
                         k8x8_t mk[2];
-                        if constexpr (LD > 0) {
+                        if constexpr (TRM >= 5) {
+                            ((thread float2 &) mk[0].thread_elements()) = TRM == 6 ? slut[kb[ccc][2*tt + 0]] : turbo_pairs_4bit[kb[ccc][2*tt + 0]];
+                            ((thread float2 &) mk[1].thread_elements()) = TRM == 6 ? slut[kb[ccc][2*tt + 1]] : turbo_pairs_4bit[kb[ccc][2*tt + 1]];
+                        } else if constexpr (LD > 0) {
                             ((thread half2 &) mk[0].thread_elements()) = TR_PAIR_B(kb[ccc][2*tt + 0], kn[ccc]);
                             ((thread half2 &) mk[1].thread_elements()) = TR_PAIR_B(kb[ccc][2*tt + 1], kn[ccc]);
                         } else {
@@ -12930,7 +12937,10 @@ void kernel_flash_attn_ext_impl(
                         }
                         FOR_UNROLL (short ccc = 0; ccc < NC; ++ccc) {
                             k8x8_t mk[2];
-                            if constexpr (LD > 0) {
+                            if constexpr (TRM >= 5) {
+                                ((thread float2 &) mk[0].thread_elements()) = TRM == 6 ? slut[kb[ccc][2*tt + 0]] : turbo_pairs_4bit[kb[ccc][2*tt + 0]];
+                                ((thread float2 &) mk[1].thread_elements()) = TRM == 6 ? slut[kb[ccc][2*tt + 1]] : turbo_pairs_4bit[kb[ccc][2*tt + 1]];
+                            } else if constexpr (LD > 0) {
                                 ((thread half2 &) mk[0].thread_elements()) = TR_PAIR_B(kb[ccc][2*tt + 0], kn[ccc]);
                                 ((thread half2 &) mk[1].thread_elements()) = TR_PAIR_B(kb[ccc][2*tt + 1], kn[ccc]);
                             } else {
@@ -13266,7 +13276,13 @@ void kernel_flash_attn_ext_impl(
                         }
                         FOR_UNROLL (short ii = 0; ii < NO; ++ii) {
                             v8x8_t mv;
-                            if constexpr (LD > 0 && NO == 8) {
+                            if constexpr (TRM >= 5) {
+                                if constexpr (NO == 8) {
+                                    ((thread float2 &) mv.thread_elements()) = TRM == 6 ? slut[vb[ii]] : turbo_pairs_4bit[vb[ii]];
+                                } else {
+                                    ((thread float2 &) mv.thread_elements()) = turbo4_pair_raw_f(pvr, 8*NO*sgitg + 8*ii + lc);
+                                }
+                            } else if constexpr (LD > 0 && NO == 8) {
                                 ((thread half2 &) mv.thread_elements()) = TR_PAIR_B(vb[ii], vn);
                             } else {
                                 ((thread half2 &) mv.thread_elements()) = TR_PAIR(pvr, 8*NO*sgitg + 8*ii + lc);
@@ -13468,7 +13484,7 @@ template<
         short Q  = OP_FLASH_ATTN_EXT_NQPSG, // queries per threadgroup
     short C  = OP_FLASH_ATTN_EXT_NCPSG, // cache items per threadgroup
     bool  QT = false,                   // transposed-Q QK form (f16 K, and the Turbo4 TR form: perf/ud-model.md steps 9, 16)
-    short TRM = 0,                      // TR form: pair table mode (0 constant, 1 threadgroup, 2 half/TRH numerics, 3/4 TRN)
+    short TRM = 0,                      // pair table: 0/1 constant/staged, 2 half/TRH, 3/4 half/TRN, 5/6 f32/TRN
     short VU = 2,                       // TR form: V loop unroll
     short LD = 0>                       // TR form: byte load form (step 16 D)
 kernel void kernel_flash_attn_ext(
@@ -13725,6 +13741,15 @@ template [[host_name("kernel_flash_attn_ext_qtns_turbo4_dk256_dv256")]] kernel f
 template [[host_name("kernel_flash_attn_ext_qtl4w_turbo4_dk128_dv128")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_turbo4_0, 8, dequantize_turbo4_0, block_turbo4_0, 8, dequantize_turbo4_0, 128, 128, OP_FLASH_ATTN_EXT_NQPSG, OP_FLASH_ATTN_EXT_NCPSG, true, 1, 4, 1>;
 template [[host_name("kernel_flash_attn_ext_qtl4w_turbo4_dk256_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_turbo4_0, 8, dequantize_turbo4_0, block_turbo4_0, 8, dequantize_turbo4_0, 256, 256, OP_FLASH_ATTN_EXT_NQPSG, OP_FLASH_ATTN_EXT_NCPSG, true, 1, 4, 1>;
 template [[host_name("kernel_flash_attn_ext_qtnw16_turbo4_dk256_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_turbo4_0, 8, dequantize_turbo4_0, block_turbo4_0, 8, dequantize_turbo4_0, 256, 256, 16, OP_FLASH_ATTN_EXT_NCPSG, true, 4, 2, 1>;
+template [[host_name("kernel_flash_attn_ext_qtnf_turbo4_dk128_dv128")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_F32, block_turbo4_0, 8, dequantize_turbo4_0, block_turbo4_0, 8, dequantize_turbo4_0, 128, 128, OP_FLASH_ATTN_EXT_NQPSG, OP_FLASH_ATTN_EXT_NCPSG, true, 5, 4, 1>;
+template [[host_name("kernel_flash_attn_ext_qtnf_turbo4_dk256_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_F32, block_turbo4_0, 8, dequantize_turbo4_0, block_turbo4_0, 8, dequantize_turbo4_0, 256, 256, OP_FLASH_ATTN_EXT_NQPSG, OP_FLASH_ATTN_EXT_NCPSG, true, 5, 4, 1>;
+template [[host_name("kernel_flash_attn_ext_qtnf16_turbo4_dk256_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_F32, block_turbo4_0, 8, dequantize_turbo4_0, block_turbo4_0, 8, dequantize_turbo4_0, 256, 256, 16, OP_FLASH_ATTN_EXT_NCPSG, true, 5, 2, 1>;
+template [[host_name("kernel_flash_attn_ext_qtnfs1_turbo4_dk128_dv128")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_F32, block_turbo4_0, 8, dequantize_turbo4_0, block_turbo4_0, 8, dequantize_turbo4_0, 128, 128, OP_FLASH_ATTN_EXT_NQPSG, OP_FLASH_ATTN_EXT_NCPSG, true, 6, 1, 1>;
+template [[host_name("kernel_flash_attn_ext_qtnfs1_turbo4_dk256_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_F32, block_turbo4_0, 8, dequantize_turbo4_0, block_turbo4_0, 8, dequantize_turbo4_0, 256, 256, OP_FLASH_ATTN_EXT_NQPSG, OP_FLASH_ATTN_EXT_NCPSG, true, 6, 1, 1>;
+template [[host_name("kernel_flash_attn_ext_qtnfs2_turbo4_dk128_dv128")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_F32, block_turbo4_0, 8, dequantize_turbo4_0, block_turbo4_0, 8, dequantize_turbo4_0, 128, 128, OP_FLASH_ATTN_EXT_NQPSG, OP_FLASH_ATTN_EXT_NCPSG, true, 6, 2, 1>;
+template [[host_name("kernel_flash_attn_ext_qtnfs2_turbo4_dk256_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_F32, block_turbo4_0, 8, dequantize_turbo4_0, block_turbo4_0, 8, dequantize_turbo4_0, 256, 256, OP_FLASH_ATTN_EXT_NQPSG, OP_FLASH_ATTN_EXT_NCPSG, true, 6, 2, 1>;
+template [[host_name("kernel_flash_attn_ext_qtnfs4_turbo4_dk128_dv128")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_F32, block_turbo4_0, 8, dequantize_turbo4_0, block_turbo4_0, 8, dequantize_turbo4_0, 128, 128, OP_FLASH_ATTN_EXT_NQPSG, OP_FLASH_ATTN_EXT_NCPSG, true, 6, 4, 1>;
+template [[host_name("kernel_flash_attn_ext_qtnfs4_turbo4_dk256_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_F32, block_turbo4_0, 8, dequantize_turbo4_0, block_turbo4_0, 8, dequantize_turbo4_0, 256, 256, OP_FLASH_ATTN_EXT_NQPSG, OP_FLASH_ATTN_EXT_NCPSG, true, 6, 4, 1>;
 template [[host_name("kernel_flash_attn_ext_qt16w_turbo4_dk256_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_turbo4_0, 8, dequantize_turbo4_0, block_turbo4_0, 8, dequantize_turbo4_0, 256, 256, 16, OP_FLASH_ATTN_EXT_NCPSG, true, 0, 2, 1>;
 template [[host_name("kernel_flash_attn_ext_qtn16_turbo4_dk256_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_turbo4_0, 8, dequantize_turbo4_0, block_turbo4_0, 8, dequantize_turbo4_0, 256, 256, 16, OP_FLASH_ATTN_EXT_NCPSG, true, 4, 2>;
 template [[host_name("kernel_flash_attn_ext_qt16_turbo4_dk256_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_turbo4_0, 8, dequantize_turbo4_0, block_turbo4_0, 8, dequantize_turbo4_0, 256, 256, 16, OP_FLASH_ATTN_EXT_NCPSG, true, 0, 2>;

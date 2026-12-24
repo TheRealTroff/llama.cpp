@@ -219,6 +219,46 @@ static int llama_trace_layer(const ggml_tensor * t, int depth = 0) {
     return -1;
 }
 
+// Optional attention fixtures for perf/turbo4-fa-accuracy.cpp; one per layer/width/cache bucket.
+static void llama_trace_fa_inputs(ggml_tensor * t, const std::string & dir, int il) {
+    static const bool enabled = getenv("LLAMA_TRACE_FA_INPUTS") != nullptr;
+    static std::set<std::string> saved;
+    if (!enabled || t->op != GGML_OP_FLASH_ATTN_EXT || il < 0) return;
+    auto * q = t->src[0]; auto * k = t->src[1]; auto * v = t->src[2]; auto * mask = t->src[3];
+    if (q->ne[0] != 256 || q->ne[3] != 1 || q->type != GGML_TYPE_F32 ||
+        k->type != GGML_TYPE_TURBO4_0 || v->type != GGML_TYPE_TURBO4_0 ||
+        !mask || mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1) return;
+    float params[3]; memcpy(params, t->op_params, sizeof(params));
+    if (t->src[4] || params[1] != 0 || params[2] != 0 ||
+        k->ne[0] != q->ne[0] || v->ne[0] != q->ne[0] || k->ne[1] != v->ne[1] ||
+        k->ne[2] != v->ne[2] || k->ne[3] != 1 || v->ne[3] != 1 ||
+        q->ne[2] % k->ne[2] != 0 || mask->ne[0] != k->ne[1] || mask->ne[1] < q->ne[1]) return;
+    const std::string key = std::to_string(il) + "-q" + std::to_string(q->ne[1]) + "-b" + std::to_string(k->ne[1] >= 8192);
+    if (!saved.insert(key).second) return;
+    const std::string path = dir + "/fa-l" + std::to_string(il) + "-q" + std::to_string(q->ne[1]) + "-kv" + std::to_string(k->ne[1]) + ".bin";
+    FILE * f = fopen(path.c_str(), "wb");
+    GGML_ASSERT(f);
+    uint32_t header[] = {0x54464131, 1, (uint32_t) q->ne[0], (uint32_t) k->ne[1],
+                        (uint32_t) q->ne[1], (uint32_t) k->ne[2], (uint32_t) (q->ne[2]/k->ne[2])};
+    GGML_ASSERT(fwrite(header, sizeof(header), 1, f) == 1);
+    GGML_ASSERT(fwrite(t->op_params, sizeof(float), 1, f) == 1);
+    auto write_rows = [&](ggml_tensor * x, int64_t rows, int64_t heads) {
+        std::vector<uint8_t> data(ggml_row_size(x->type, x->ne[0]));
+        for (int64_t h = 0; h < heads; ++h) {
+            for (int64_t r = 0; r < rows; ++r) {
+                ggml_backend_tensor_get(x, data.data(), h*x->nb[2] + r*x->nb[1], data.size());
+                GGML_ASSERT(fwrite(data.data(), data.size(), 1, f) == 1);
+            }
+        }
+    };
+    write_rows(q, q->ne[1], q->ne[2]);
+    write_rows(k, k->ne[1], k->ne[2]);
+    write_rows(v, v->ne[1], v->ne[2]);
+    write_rows(mask, q->ne[1], 1);
+    fclose(f);
+    LLAMA_LOG_INFO("attention fixture: %s\n", path.c_str());
+}
+
 static bool llama_trace_cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
     GGML_UNUSED(user_data);
     auto & st = llama_trace();
@@ -228,6 +268,14 @@ static bool llama_trace_cb_eval(struct ggml_tensor * t, bool ask, void * user_da
     if (nbytes > st.max_bytes) return false;
     const int il = llama_trace_layer(t);
     const bool want = st.all_layers || (il >= 0 ? st.layers.count(il) > 0 : t->name[0] != 0);
+    // Fixture-only capture avoids serializing/hashing unrelated tensors and writing raw graph dumps.
+    static const bool fa_inputs_only = getenv("LLAMA_TRACE_FA_INPUTS") != nullptr;
+    if (fa_inputs_only) {
+        const bool want_fa = want && il >= 0 && t->op == GGML_OP_FLASH_ATTN_EXT;
+        if (ask) return want_fa;
+        if (want_fa) llama_trace_fa_inputs(t, st.dir, il);
+        return true;
+    }
     auto canary_read = [&](uint64_t & h) -> bool {
         // read [end of t, end + canary) if it stays inside t's buffer
         ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;

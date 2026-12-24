@@ -1951,11 +1951,28 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
     // 6: TRN - norms folded out of the dequant, applied per key tile to the score tile (qtn, NOT byte-identical, step 16 C);
     // 7: TRN + 8-byte loads per two tiles (qtnw, qtnw16 at Q16); 8: TRN + one load per chunk and shuffles (qtns, refuted);
     // 9: the byte-identical qtl4 with the 8-byte loads (qtl4w) (step 16 D); "=0" off
+    // 10: folded norms with f32 K/V centroids; 11/12/13: staged f32 table, V unroll 1/2/4.
+    // These experimental arithmetic-accuracy forms are NOT fidelity/byte-identical changes.
+    // Q16 uses the constant f32 table for all four (perf/turbo4-fa-accuracy.md).
     const int fa_tr = ggml_metal_flash_attn_ext_tr(op);
     if (fa_tr > 0) {
-        const char * form = fa_tr == 2 ? "qtl" : fa_tr == 3 ? "qtl4" : fa_tr == 4 ? "qth" : fa_tr == 5 ? "qth4" : fa_tr == 6 ? "qtn" : fa_tr == 7 ? "qtnw" : fa_tr == 8 ? "qtns" : fa_tr == 9 ? "qtl4w" : "qt";
+        const char * form = "qt";
+        switch (fa_tr) {
+            case  2: form = "qtl";     break;
+            case  3: form = "qtl4";    break;
+            case  4: form = "qth";     break;
+            case  5: form = "qth4";    break;
+            case  6: form = "qtn";     break;
+            case  7: form = "qtnw";    break;
+            case  8: form = "qtns";    break;
+            case  9: form = "qtl4w";   break;
+            case 10: form = "qtnf";    break;
+            case 11: form = "qtnfs1";  break;
+            case 12: form = "qtnfs2";  break;
+            case 13: form = "qtnfs4";  break;
+        }
         if (ggml_metal_flash_attn_ext_q16(op, gqa_heads)) {
-            form = fa_tr == 7 ? "qtnw16" : (fa_tr == 6 || fa_tr == 8) ? "qtn16" : (fa_tr == 4 || fa_tr == 5) ? "qth16" : fa_tr == 9 ? "qt16w" : "qt16"; // the 16-row tile: constant or half table (no scratch for the staged one)
+            form = (fa_tr >= 10 && fa_tr <= 13) ? "qtnf16" : fa_tr == 7 ? "qtnw16" : (fa_tr == 6 || fa_tr == 8) ? "qtn16" : (fa_tr == 4 || fa_tr == 5) ? "qth16" : fa_tr == 9 ? "qt16w" : "qt16"; // the 16-row tile: constant or half table (no scratch for the staged one)
         }
         snprintf(base, 256, "kernel_flash_attn_ext_%s_turbo4_dk%d_dv%d", form, dk, dv);
     }
