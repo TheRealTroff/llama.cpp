@@ -19,8 +19,9 @@ the q4 line so we can launch them if we want to." Nothing in either pick changed
 - **The q4 weights are not on local disk.** `Qwen3.8-27B-uniform-Q4_0-SOA-V1.gguf` (14.3 GiB) is at
   `/Volumes/offload/play-archive/models/` with its `.sha256`. Before `perf/serve.sh q4`, a `LINE=q4` arm or a q4 mint:
   `cp /Volumes/offload/play-archive/models/Qwen3.8-27B-uniform-Q4_0-SOA-V1.gguf ~/play/` (about 10-20 min over WiFi),
-  then check the sha256. The ud weights, the DSpine drafter (both lines), the DFlash2 drafter and the projector stayed
-  local; a verified copy of each is in the same offload directory.
+  then check the sha256. The ud weights, the DSpine drafter (both lines) and the projector stayed
+  local; a verified copy of each is in the same offload directory. The DFlash2 drafter (the drafter before DSpine) is
+  there too and was removed locally.
   **Trap: several harnesses still default to q4** (`run-prod-pick.sh` `LINE=q4`, `run-specev-replay-gate.sh`
   `PICK_LINES=q4`): pass `LINE=ud` / `PICK_LINES=ud`, or the server dies on a missing model file.
 - **Experiment output is on offload.** `~/play/kvquant-experiments/results`, `census`, `profiles` and the harness slot
@@ -32,7 +33,8 @@ the q4 line so we can launch them if we want to." Nothing in either pick changed
   date is in there. Restore one directory:
   `cd ~/play/kvquant-experiments && zstd -dc /Volumes/offload/play-archive/kvquant-experiments/cleanup-dec24/results.tar.zst | tar -xf - results/<dir>`.
   The three directories exist locally, empty, and the harnesses write new output into them as before. `data/` (prompts,
-  chat renders, agent prompts), `logs/`, `slots/serve-ud`, `slots/serve-q4` and the loose scripts stayed local; the
+  chat renders, agent prompts), `logs/`, `slots/serve-ud` and the loose scripts stayed local (`slots/serve-q4` was deleted, no copy: the server
+  makes prefix saves again); the
   scripts the notes cite are also in the tree at `perf/kvquant-experiments/`.
 - **Every local branch is on the fork** (`TheRealTroff/llama.cpp`), parked and refuted experiments included. The five
   side worktrees were removed, branches kept; `exp/turbo4-fa-accuracy` now carries its 2026-09-08 working tree
@@ -40,6 +42,12 @@ the q4 line so we can launch them if we want to." Nothing in either pick changed
   which had never been committed. Two trees remain: `~/play/llama.cpp` (it holds the `.git` directory of every worktree
   - never delete it) and `~/play/llama.cpp-prod`. Resume an experiment with
   `git -C ~/play/llama.cpp-prod worktree add ../llama.cpp-<name> exp/<name>`.
+- **Merged the same day** (owner): the six `exp/m4-*` branches of the Oct 27-29 prediction campaign (notes, probes and
+  harnesses under `perf/`, no source file: `dependent-loads.md`, `prediction-lab.md`, `metal-measurement.md`,
+  `skinny-footprint-oct28.md`, `skinny-prefetch-study.md` / `-results.md`, `skinny-pingpong.md`,
+  `prefetch-window-results.md`; the conclusions are in `kernel-perf-model.md`) and `exp/prefix-refresh`
+  (`prefix-slot-saves.md`, last section). Every other experiment branch stays parked on the fork, `exp/mm-token-scale`
+  (the antares-1b f16 overflow fix) included.
 
 ## Only one build is the right build
 
