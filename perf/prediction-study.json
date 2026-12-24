@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "name": "m4-q4soa-w8-cache-residency-v1",
+  "question": "Does caching the weight stream change sensitivity to additional threadgroup memory?",
+  "scope": "Apple M4 Pro; stored q4_0_soa; f32 activations; m=17408,n=8,k=5120 (FFN gate/up); current ggml perf schedule",
+  "shape": {"m": 17408, "n": 8, "k": 5120},
+  "correctness_shape": {"m": 256, "n": 8, "k": 512},
+  "kernel": "kernel_mul_mm_skinny_q4_0_soa_f32",
+  "env": {
+    "GGML_MM_SKINNY_BSPLIT": "2",
+    "GGML_MM_REGPAD": "0",
+    "GGML_TEST_SEED": "271828",
+    "GGML_METAL_SYNC_TIMEOUT": "12",
+    "GGML_METAL_LOG_LEVEL": "2"
+  },
+  "arms": {
+    "base": {"probe": 0, "pad": 0, "correct_output": true},
+    "cached": {"probe": 2, "pad": 0, "correct_output": false},
+    "padded": {"probe": 0, "pad": 8192, "correct_output": true},
+    "joint": {"probe": 2, "pad": 8192, "correct_output": false}
+  },
+  "blocks": 4,
+  "warmup_per_arm": 1,
+  "timeout_seconds": 180,
+  "max_bracket_drift": 0.03,
+  "max_control_spread": 0.06,
+  "max_phase_shift": 0.05,
+  "prediction_margin": 0.03,
+  "models": {
+    "additive": "joint/base = cached/base + padded/base - 1; absolute effects add",
+    "proportional": "joint/base = (cached/base)*(padded/base); relative effects multiply",
+    "cache_relieves_padding": "cached weights remove 50-100% of the added-memory penalty; a hypothesis about interaction, not a proof of occupancy"
+  },
+  "prior_evidence": [
+    "The October 27 pilot of this protocol has now observed the joint arm: ratio 1.018-1.039; additive and proportional models rejected, cache_relieves_padding compatible. Repeating it is replication, not a fresh held-out discovery. See perf/prediction-pilot-oct27.md.",
+    "perf/issue-probes.md contains previously observed single-factor timings; these are prior evidence, not held-out validation.",
+    "PROBE=2 reuses weight addresses and produces incorrect values. It is not a correctness-preserving optimization or a measurement of DRAM traffic.",
+    "Padding changes the allocation request without changing the selected pipeline. Resident threadgroups are not directly measured.",
+    "The existing perf harness can overlap repeated dispatches; this study's isolated result is specific to that schedule.",
+    "No opcode-class confidence or profiler issue weights are used to infer hardware utilization."
+  ],
+  "graph": {
+    "line": "q4",
+    "depth": 7,
+    "kv": "turbo4",
+    "n_predict": 300,
+    "port": 8099,
+    "arms": ["base", "padded", "padded", "base"],
+    "target_member": "m1 MUL_MAT q4_0_soa 5120,17408,1,1 5120,8,1,1 17408,8,1,1",
+    "prediction": "The padding ratio transfers from the isolated shape to its matching concurrency group, within the calibration envelope plus prediction_margin. End-to-end throughput has no numerical prediction in v1."
+  }
+}
