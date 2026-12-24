@@ -89,10 +89,11 @@ def conditions(pair=None):
     return result
 
 
-def freeze(out, seed, pair=None):
-    evidence = read(ROOT/"build-measurement/code-validation.json")
-    require(evidence.get("metallib_sha256") == sha(ROOT/"build-measurement/experiment.metallib"), "Native inspection does not identify this metallib")
-    require(evidence.get("source_sha256") == sha(ROOT/"build-measurement/experiment.metal"), "Native inspection does not identify this generated source")
+def freeze(out, seed, pair=None, build=None):
+    build = (build or ROOT/"build-measurement").resolve()
+    evidence = read(build/"code-validation.json")
+    require(evidence.get("metallib_sha256") == sha(build/"experiment.metallib"), "Native inspection does not identify this metallib")
+    require(evidence.get("source_sha256") == sha(build/"experiment.metal"), "Native inspection does not identify this generated source")
     cells = conditions(pair)
     require(all(arm["kernel"] in evidence for cell in cells for arm in cell["arms"]), "Missing kernel-specific native inspection")
     out.mkdir(parents=True, exist_ok=False)
@@ -118,15 +119,15 @@ def freeze(out, seed, pair=None):
             name = f"{len(jobs):03d}-{cell['name']}-r{wave}"
             write(out/"plans"/(name+".json"), plan)
             jobs.append(dict(name=name, condition=cell["name"], wave=wave))
-    sources = [ROOT/"build-measurement/metal-measurement", ROOT/"build-measurement/experiment.metallib",
-               ROOT/"build-measurement/experiment.metal", ROOT/"perf/metal-measurement.mm",
+    sources = [build/"metal-measurement", build/"experiment.metallib",
+               build/"experiment.metal", ROOT/"perf/metal-measurement.mm",
                ROOT/"perf/metal-measurement.py", ROOT/"perf/build-metal-measurement.py", ROOT/"perf/test-metal-measurement.py",
-               ROOT/"build-measurement/code-validation.json", ROOT/"build-measurement/measurement_alu.mir",
-               ROOT/"build-measurement/alu-joined.json", ROOT/"build-measurement/alu-stats.txt",
+               build/"code-validation.json", build/"measurement_alu.mir",
+               build/"alu-joined.json", build/"alu-stats.txt",
                ROOT/"ggml/src/ggml-metal/ggml-metal-impl.h"]
     for source in sources:
         shutil.copy2(source, out/"artifacts"/source.name)
-    protocol = dict(method=METHOD, created=now(), seed=seed, processes_per_condition=8,
+    protocol = dict(method=METHOD, created=now(), seed=seed, processes_per_condition=8, build_directory=str(build),
                     uncertainty_unit="fresh process; same-session inference, not independent days",
                     primary="geometric mean of process B/A ratios; each ratio uses all measured GPU durations",
                     interval="two-sided Student t, df=7, on log process ratios; no dispatch-level pseudoreplication",
@@ -308,10 +309,11 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--seed", type=int, default=281001)
     parser.add_argument("--pair", type=Path, help="JSON m,k,arms for an A/B comparison with concurrent A/A and B/B controls")
+    parser.add_argument("--build", type=Path, help="Build artifacts to freeze; default build-measurement")
     args = parser.parse_args()
     out = args.directory.resolve()
     if args.action == "freeze":
-        freeze(out, args.seed, read(args.pair) if args.pair else None)
+        freeze(out, args.seed, read(args.pair) if args.pair else None, args.build)
     elif args.action == "run":
         run(out)
     else:
