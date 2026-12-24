@@ -8,6 +8,37 @@ from 2026-11-10, 26.5.2 before that; the OS history is in `kernel-census.md`).
 (2026-09-05). Read it before proposing a lever - it lists what paid, what was closed, and
 the two decisions that mattered as much as the kernels.
 
+## Workspace state since 2026-12-24: the ud line on disk, the rest on offload
+
+Owner 2026-12-24: "Realistically, what we're going to get going forward on qwen3.8-27b is going to be bug fixes",
+then "Let's keep the UD line. The performance difference just isn't big enough. That said, archive the model files for
+the q4 line so we can launch them if we want to." Nothing in either pick changed; this is where things are.
+
+- **The q4 weights are not on local disk.** `Qwen3.8-27B-uniform-Q4_0-SOA-V1.gguf` (14.3 GiB) is at
+  `/Volumes/offload/play-archive/models/` with its `.sha256`. Before `perf/serve.sh q4`, a `LINE=q4` arm or a q4 mint:
+  `cp /Volumes/offload/play-archive/models/Qwen3.8-27B-uniform-Q4_0-SOA-V1.gguf ~/play/` (about 10-20 min over WiFi),
+  then check the sha256. The ud weights, the DSpine drafter (both lines), the DFlash2 drafter and the projector stayed
+  local; a verified copy of each is in the same offload directory.
+  **Trap: several harnesses still default to q4** (`run-prod-pick.sh` `LINE=q4`, `run-specev-replay-gate.sh`
+  `PICK_LINES=q4`): pass `LINE=ud` / `PICK_LINES=ud`, or the server dies on a missing model file.
+- **Experiment output is on offload.** `~/play/kvquant-experiments/results`, `census`, `profiles` and the harness slot
+  saves `slots/ud-200k*` and `slots/ud-8k*` (26 GiB) are in
+  `/Volumes/offload/play-archive/kvquant-experiments/cleanup-dec24/` as `results.tar.zst`, `census.tar.zst`,
+  `profiles.tar.zst` and `slots-harness.tar.zst` (11.3 GiB), paths relative to `kvquant-experiments/`. Beside each:
+  `<name>.files.txt`, the `tar -tv` listing - grep it before unpacking anything - and `MANIFEST.txt` (sha256, entry
+  counts). Every `kvquant-experiments/results/...`, `census/...` or `profiles/...` path a note cites from before this
+  date is in there. Restore one directory:
+  `cd ~/play/kvquant-experiments && zstd -dc /Volumes/offload/play-archive/kvquant-experiments/cleanup-dec24/results.tar.zst | tar -xf - results/<dir>`.
+  The three directories exist locally, empty, and the harnesses write new output into them as before. `data/` (prompts,
+  chat renders, agent prompts), `logs/`, `slots/serve-ud`, `slots/serve-q4` and the loose scripts stayed local; the
+  scripts the notes cite are also in the tree at `perf/kvquant-experiments/`.
+- **Every local branch is on the fork** (`TheRealTroff/llama.cpp`), parked and refuted experiments included. The five
+  side worktrees were removed, branches kept; `exp/turbo4-fa-accuracy` now carries its 2026-09-08 working tree
+  (`8268ffe81`: the float-centroid Turbo4 attention forms, the FP64 accuracy harness, `perf/turbo4-fa-accuracy.md`),
+  which had never been committed. Two trees remain: `~/play/llama.cpp` (it holds the `.git` directory of every worktree
+  - never delete it) and `~/play/llama.cpp-prod`. Resume an experiment with
+  `git -C ~/play/llama.cpp-prod worktree add ../llama.cpp-<name> exp/<name>`.
+
 ## Only one build is the right build
 
 **`/Users/troff/play/llama.cpp-prod/build`.** It is now the only llama.cpp build directory

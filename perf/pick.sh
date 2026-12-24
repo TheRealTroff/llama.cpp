@@ -139,6 +139,7 @@ PICK_MANIFEST=(
 # ud same-top 96.58 -> 95.83 (-0.75 pt), mean KLD 0.0135 -> 0.0173 (ud-model.md step 16). Owner 2026-09-07: on
 # for both lines by default; the UD spend is the context it buys.
 
+# NOT ON LOCAL DISK since 2026-12-24 (owner: keep the ud line, archive q4): restore from /Volumes/offload/play-archive/models/ first - README "Workspace state since 2026-12-24"
 PICK_MODEL_Q4=/Users/troff/play/Qwen3.8-27B-uniform-Q4_0-SOA-V1.gguf
 # -SOA-V3 since 2026-10-01 (owner: "I think I'll take it"): V2 + the Q6_K vocab head stored as Q6_K_SOA
 # (`llama-gguf-repack --head`, ud-soa-head.md): pairwise decode KLD vs the native head < 5e-7 mean at widths 1/2/4/5/8,
